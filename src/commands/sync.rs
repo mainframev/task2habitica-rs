@@ -7,13 +7,22 @@ use crate::{
     error::Result,
     habitica::{HabiticaClient, StatsCache},
     sync::{ConflictResolver, ResolutionAction},
-    taskwarrior::{TaskStatus, TaskwarriorClient},
+    taskwarrior::{TaskStatus, TaskStore, TaskwarriorClient},
 };
 
 pub fn handle_sync(config: &Config) -> Result<()> {
     let tw_client = TaskwarriorClient::new();
     let h_client = HabiticaClient::new(config)?;
-    let resolver = ConflictResolver::new(config, &h_client);
+    run_sync(config, &tw_client, &h_client)
+}
+
+/// Sync tasks using the supplied task store and Habitica client
+pub fn run_sync(
+    config: &Config,
+    tw_client: &impl TaskStore,
+    h_client: &HabiticaClient,
+) -> Result<()> {
+    let resolver = ConflictResolver::new(config, h_client);
 
     println!("Syncing tasks between Taskwarrior and Habitica...\n");
 
