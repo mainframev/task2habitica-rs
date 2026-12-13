@@ -144,8 +144,8 @@ pub fn tasks_are_equivalent(tw_task: &Task, h_task: &HabiticaTask) -> bool {
     }
 
     // Check status
-    let tw_completed = tw_task.status.is_completed();
-    if tw_completed != h_task.completed {
+    let h_completed = h_task.effective_status() == HabiticaTaskStatus::Completed;
+    if tw_task.status.is_completed() != h_completed {
         return false;
     }
 
@@ -234,6 +234,47 @@ mod tests {
     #[test]
     fn test_tasks_are_equivalent() {
         let tw_task = test_tw_task();
+        let h_task = taskwarrior_to_habitica(&tw_task, None).unwrap().unwrap();
+
+        assert!(tasks_are_equivalent(&tw_task, &h_task));
+    }
+
+    #[test]
+    fn test_imported_not_due_daily_is_equivalent() {
+        let mut h_task = test_h_task();
+        h_task.task_type = HabiticaTaskType::Daily;
+
+        let tw_task = habitica_to_taskwarrior(&h_task, None).unwrap();
+
+        assert_eq!(tw_task.status, TaskStatus::Completed);
+        assert!(tasks_are_equivalent(&tw_task, &h_task));
+    }
+
+    #[test]
+    fn test_due_daily_is_equivalent_to_pending() {
+        let mut tw_task = test_tw_task();
+        tw_task.habitica_task_type = Some(TaskType::Daily);
+        let mut h_task = taskwarrior_to_habitica(&tw_task, None).unwrap().unwrap();
+        h_task.is_due = true;
+
+        assert!(tasks_are_equivalent(&tw_task, &h_task));
+    }
+
+    #[test]
+    fn test_due_daily_is_not_equivalent_to_completed() {
+        let mut tw_task = test_tw_task();
+        tw_task.habitica_task_type = Some(TaskType::Daily);
+        let mut h_task = taskwarrior_to_habitica(&tw_task, None).unwrap().unwrap();
+        h_task.is_due = true;
+        tw_task.status = TaskStatus::Completed;
+
+        assert!(!tasks_are_equivalent(&tw_task, &h_task));
+    }
+
+    #[test]
+    fn test_completed_todo_is_equivalent() {
+        let mut tw_task = test_tw_task();
+        tw_task.status = TaskStatus::Completed;
         let h_task = taskwarrior_to_habitica(&tw_task, None).unwrap().unwrap();
 
         assert!(tasks_are_equivalent(&tw_task, &h_task));
