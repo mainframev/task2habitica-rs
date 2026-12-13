@@ -5,7 +5,7 @@ use crate::{
     error::Result,
     habitica::{HabiticaClient, StatsCache},
     sync::ConflictResolver,
-    taskwarrior::{Task, TaskwarriorClient},
+    taskwarrior::Task,
 };
 
 /// Handle the 'add' hook command
@@ -36,11 +36,10 @@ pub fn handle_add(config: &Config) -> Result<()> {
     })?;
 
     // Initialize clients
-    let tw_client = TaskwarriorClient::new();
     let h_client = HabiticaClient::new(config)?;
 
     // Create resolver
-    let resolver = ConflictResolver::new(config, &tw_client, &h_client);
+    let resolver = ConflictResolver::new(config, &h_client);
 
     // Initialize stats cache if task is completed
     let mut stats_cache = if task.status.is_completed() {
