@@ -8,6 +8,14 @@ use crate::{
 /// Client for interacting with Taskwarrior
 pub struct TaskwarriorClient;
 
+/// The Taskwarrior operations the sync command needs. Implemented by
+/// `TaskwarriorClient`; tests use an in-memory implementation.
+pub trait TaskStore {
+    fn get_pending_without_habitica(&self) -> Result<Vec<Task>>;
+    fn get_tasks_with_habitica(&self) -> Result<Vec<Task>>;
+    fn import(&self, task: &Task) -> Result<String>;
+}
+
 impl TaskwarriorClient {
     pub const fn new() -> Self {
         TaskwarriorClient
@@ -108,6 +116,20 @@ impl TaskwarriorClient {
 impl Default for TaskwarriorClient {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl TaskStore for TaskwarriorClient {
+    fn get_pending_without_habitica(&self) -> Result<Vec<Task>> {
+        TaskwarriorClient::get_pending_without_habitica(self)
+    }
+
+    fn get_tasks_with_habitica(&self) -> Result<Vec<Task>> {
+        TaskwarriorClient::get_tasks_with_habitica(self)
+    }
+
+    fn import(&self, task: &Task) -> Result<String> {
+        TaskwarriorClient::import(self, task)
     }
 }
 
