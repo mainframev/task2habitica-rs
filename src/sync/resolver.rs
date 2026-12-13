@@ -185,7 +185,62 @@ impl<'a> ConflictResolver<'a> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use std::time::Duration;
+
+    use uuid::Uuid;
+
+    use crate::taskwarrior::TaskStatus;
+
     use super::*;
+
+    fn test_config(directory: &tempfile::TempDir) -> Config {
+        Config {
+            habitica_user_id: "test-user".to_string(),
+            habitica_api_key: "test-key".to_string(),
+            task_note_dir: directory.path().join("notes"),
+            task_note_prefix: "[tasknote]".to_string(),
+            task_note_extension: ".txt".to_string(),
+            data_location: directory.path().to_path_buf(),
+            verbose: false,
+        }
+    }
+
+    fn test_task(status: TaskStatus) -> Task {
+        Task {
+            uuid: Uuid::new_v4(),
+            description: "Test task".to_string(),
+            status,
+            modified: None,
+            due: None,
+            annotations: None,
+            habitica_uuid: None,
+            habitica_difficulty: None,
+            habitica_task_type: None,
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    fn mock_create(server: &mut mockito::Server, id: Uuid) -> mockito::Mock {
+        server
+            .mock("POST", "/v3/tasks/user")
+            .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+                "text": "Test task", "type": "todo", "priority": 1.0, "notes": ""
+            })))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                serde_json::json!({
+                    "success": true,
+                    "data": {
+                        "id": id, "text": "Test task", "notes": "", "type": "todo",
+                        "priority": 1, "completed": false, "updatedAt": "2026-01-01T00:00:00Z"
+                    }
+                })
+                .to_string(),
+            )
+            .expect(1)
+            .create()
+    }
 
     #[test]
     fn test_resolution_action() {
@@ -193,5 +248,56 @@ mod tests {
         let _action = ResolutionAction::NoChange;
         let _action = ResolutionAction::UseTaskwarrior;
         let _action = ResolutionAction::UseHabitica;
+    }
+
+    #[test]
+    fn push_pending_task_creates_and_links_task() {
+        let mut server = mockito::Server::new();
+        let directory = tempfile::tempdir().unwrap();
+        let config = test_config(&directory);
+        let client = HabiticaClient::with_base_url(&config, server.url(), Duration::ZERO).unwrap();
+        let resolver = ConflictResolver::new(&config, &client);
+        let id = Uuid::new_v4();
+        let create = mock_create(&mut server, id);
+        let score = server
+            .mock("POST", format!("/v3/tasks/{id}/score/up").as_str())
+            .expect(0)
+            .create();
+
+        let updated = resolver
+            .push_to_habitica(&test_task(TaskStatus::Pending), &mut None)
+            .unwrap();
+
+        assert_eq!(updated.habitica_uuid, Some(id));
+        assert_eq!(updated.status, TaskStatus::Pending);
+        create.assert();
+        score.assert();
+    }
+
+    #[test]
+    fn push_completed_task_creates_and_scores_once() {
+        let mut server = mockito::Server::new();
+        let directory = tempfile::tempdir().unwrap();
+        let config = test_config(&directory);
+        let client = HabiticaClient::with_base_url(&config, server.url(), Duration::ZERO).unwrap();
+        let resolver = ConflictResolver::new(&config, &client);
+        let id = Uuid::new_v4();
+        let create = mock_create(&mut server, id);
+        let score = server
+            .mock("POST", format!("/v3/tasks/{id}/score/up").as_str())
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"success":true,"data":{}}"#)
+            .expect(1)
+            .create();
+
+        let updated = resolver
+            .push_to_habitica(&test_task(TaskStatus::Completed), &mut None)
+            .unwrap();
+
+        assert_eq!(updated.habitica_uuid, Some(id));
+        assert_eq!(updated.status, TaskStatus::Completed);
+        create.assert();
+        score.assert();
     }
 }

@@ -171,7 +171,231 @@ pub fn run_sync(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
+    use std::{cell::RefCell, time::Duration};
+
+    use crate::{error::Error, taskwarrior::Task};
+
+    use super::*;
+
+    struct FakeStore {
+        tasks: Vec<Task>,
+        imported: RefCell<Vec<Task>>,
+    }
+
+    impl TaskStore for FakeStore {
+        fn get_pending_without_habitica(&self) -> Result<Vec<Task>> {
+            Ok(self
+                .tasks
+                .iter()
+                .filter(|t| t.habitica_uuid.is_none() && t.status == TaskStatus::Pending)
+                .cloned()
+                .collect())
+        }
+
+        fn get_tasks_with_habitica(&self) -> Result<Vec<Task>> {
+            Ok(self
+                .tasks
+                .iter()
+                .filter(|t| t.habitica_uuid.is_some())
+                .cloned()
+                .collect())
+        }
+
+        fn import(&self, task: &Task) -> Result<String> {
+            self.imported.borrow_mut().push(task.clone());
+            Ok(String::new())
+        }
+    }
+
+    fn test_config(directory: &tempfile::TempDir) -> Config {
+        Config {
+            habitica_user_id: "test-user".to_string(),
+            habitica_api_key: "test-key".to_string(),
+            task_note_dir: directory.path().join("notes"),
+            task_note_prefix: "[tasknote]".to_string(),
+            task_note_extension: ".txt".to_string(),
+            data_location: directory.path().to_path_buf(),
+            verbose: false,
+        }
+    }
+
+    fn test_store(tasks: Vec<Task>) -> FakeStore {
+        FakeStore {
+            tasks,
+            imported: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn linked_task(id: Uuid, status: TaskStatus) -> Task {
+        Task {
+            uuid: Uuid::new_v4(),
+            description: "Test task".to_string(),
+            status,
+            modified: None,
+            due: None,
+            annotations: None,
+            habitica_uuid: Some(id),
+            habitica_difficulty: None,
+            habitica_task_type: None,
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    fn mock_sync_reads(
+        server: &mut mockito::Server,
+        todos: serde_json::Value,
+    ) -> Vec<mockito::Mock> {
+        let mut mocks = Vec::new();
+        for (task_type, data) in [
+            ("todos", todos),
+            ("dailys", serde_json::json!([])),
+            ("_allCompletedTodos", serde_json::json!([])),
+        ] {
+            mocks.push(
+                server
+                    .mock("GET", "/v3/tasks/user")
+                    .match_query(mockito::Matcher::UrlEncoded(
+                        "type".into(),
+                        task_type.into(),
+                    ))
+                    .with_status(200)
+                    .with_header("content-type", "application/json")
+                    .with_body(serde_json::json!({"success": true, "data": data}).to_string())
+                    .expect(1)
+                    .create(),
+            );
+        }
+        mocks.push(
+            server
+                .mock("GET", "/v4/user")
+                .with_status(200)
+                .with_header("content-type", "application/json")
+                .with_body(
+                    r#"{"success":true,"data":{"stats":{"hp":50,"mp":10,"exp":0,"gp":0,"lvl":1}}}"#,
+                )
+                .expect(1)
+                .create(),
+        );
+        mocks
+    }
+
+    fn todo(id: Uuid) -> serde_json::Value {
+        serde_json::json!([{
+            "id": id, "text": "Test task", "notes": "", "type": "todo",
+            "priority": 1, "completed": false, "updatedAt": "2026-01-01T00:00:00Z"
+        }])
+    }
+
     #[test]
-    fn test_sync_command_exists() {}
+    fn imports_habitica_only_todo() {
+        let mut server = mockito::Server::new();
+        let directory = tempfile::tempdir().unwrap();
+        let config = test_config(&directory);
+        let client = HabiticaClient::with_base_url(&config, server.url(), Duration::ZERO).unwrap();
+        let id = Uuid::new_v4();
+        let mocks = mock_sync_reads(&mut server, todo(id));
+        let store = test_store(Vec::new());
+
+        run_sync(&config, &store, &client).unwrap();
+
+        let imported = store.imported.borrow();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].habitica_uuid, Some(id));
+        assert_eq!(imported[0].status, TaskStatus::Pending);
+        assert_eq!(imported[0].description, "Test task");
+        for mock in mocks {
+            mock.assert();
+        }
+    }
+
+    #[test]
+    fn missing_linked_pending_task_is_deleted_and_unlinked() {
+        let mut server = mockito::Server::new();
+        let directory = tempfile::tempdir().unwrap();
+        let config = test_config(&directory);
+        let client = HabiticaClient::with_base_url(&config, server.url(), Duration::ZERO).unwrap();
+        let mocks = mock_sync_reads(&mut server, serde_json::json!([]));
+        let task = linked_task(Uuid::new_v4(), TaskStatus::Pending);
+        let store = test_store(vec![task.clone()]);
+
+        run_sync(&config, &store, &client).unwrap();
+
+        let imported = store.imported.borrow();
+        assert_eq!(imported.len(), 1);
+        // characterization: plan 003 changes this
+        assert_eq!(imported[0].status, TaskStatus::Deleted);
+        assert_eq!(imported[0].habitica_uuid, None);
+        assert_eq!(imported[0].uuid, task.uuid);
+        for mock in mocks {
+            mock.assert();
+        }
+    }
+
+    #[test]
+    fn missing_linked_completed_task_stays_completed_and_is_unlinked() {
+        let mut server = mockito::Server::new();
+        let directory = tempfile::tempdir().unwrap();
+        let config = test_config(&directory);
+        let client = HabiticaClient::with_base_url(&config, server.url(), Duration::ZERO).unwrap();
+        let mocks = mock_sync_reads(&mut server, serde_json::json!([]));
+        let task = linked_task(Uuid::new_v4(), TaskStatus::Completed);
+        let store = test_store(vec![task.clone()]);
+
+        run_sync(&config, &store, &client).unwrap();
+
+        let imported = store.imported.borrow();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].status, TaskStatus::Completed);
+        assert_eq!(imported[0].habitica_uuid, None);
+        assert_eq!(imported[0].uuid, task.uuid);
+        for mock in mocks {
+            mock.assert();
+        }
+    }
+
+    #[test]
+    fn equivalent_tasks_are_not_imported_or_updated() {
+        let mut server = mockito::Server::new();
+        let directory = tempfile::tempdir().unwrap();
+        let config = test_config(&directory);
+        let client = HabiticaClient::with_base_url(&config, server.url(), Duration::ZERO).unwrap();
+        let id = Uuid::new_v4();
+        let mocks = mock_sync_reads(&mut server, todo(id));
+        let update = server
+            .mock("PUT", format!("/v3/tasks/{id}").as_str())
+            .expect(0)
+            .create();
+        let store = test_store(vec![linked_task(id, TaskStatus::Pending)]);
+
+        run_sync(&config, &store, &client).unwrap();
+
+        assert!(store.imported.borrow().is_empty());
+        update.assert();
+        for mock in mocks {
+            mock.assert();
+        }
+    }
+
+    #[test]
+    fn api_failure_returns_error_without_importing_tasks() {
+        let mut server = mockito::Server::new();
+        let directory = tempfile::tempdir().unwrap();
+        let config = test_config(&directory);
+        let client = HabiticaClient::with_base_url(&config, server.url(), Duration::ZERO).unwrap();
+        let failed_read = server
+            .mock("GET", "/v3/tasks/user")
+            .match_query(mockito::Matcher::UrlEncoded("type".into(), "todos".into()))
+            .with_status(500)
+            .expect(1)
+            .create();
+        let store = test_store(vec![linked_task(Uuid::new_v4(), TaskStatus::Pending)]);
+
+        let result = run_sync(&config, &store, &client);
+
+        assert!(matches!(result, Err(Error::HabiticaApiError(_))));
+        assert!(store.imported.borrow().is_empty());
+        failed_read.assert();
+    }
 }

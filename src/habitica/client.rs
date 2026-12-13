@@ -328,12 +328,97 @@ impl HabiticaClient {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    fn test_client(server: &mockito::Server, directory: &tempfile::TempDir) -> HabiticaClient {
+        let config = Config {
+            habitica_user_id: "test-user".to_string(),
+            habitica_api_key: "test-key".to_string(),
+            task_note_dir: directory.path().join("notes"),
+            task_note_prefix: "[tasknote]".to_string(),
+            task_note_extension: ".txt".to_string(),
+            data_location: directory.path().to_path_buf(),
+            verbose: false,
+        };
+        HabiticaClient::with_base_url(&config, server.url(), Duration::ZERO).unwrap()
+    }
 
     #[test]
     fn test_score_direction() {
         assert_eq!(ScoreDirection::Up.as_str(), "up");
         assert_eq!(ScoreDirection::Down.as_str(), "down");
+    }
+
+    #[test]
+    fn get_tasks_parses_todos() {
+        let mut server = mockito::Server::new();
+        let directory = tempfile::tempdir().unwrap();
+        let client = test_client(&server, &directory);
+        let id = Uuid::new_v4();
+        let mock = server
+            .mock("GET", "/v3/tasks/user")
+            .match_query(mockito::Matcher::UrlEncoded("type".into(), "todos".into()))
+            .match_header("x-api-user", "test-user")
+            .match_header("x-api-key", "test-key")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                serde_json::json!({
+                    "success": true,
+                    "data": [{
+                        "id": id, "text": "Test task", "notes": "", "type": "todo",
+                        "priority": 1, "completed": false, "updatedAt": "2026-01-01T00:00:00Z"
+                    }]
+                })
+                .to_string(),
+            )
+            .expect(1)
+            .create();
+
+        let tasks = client.get_tasks(Some("todos")).unwrap();
+
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, Some(id));
+        assert_eq!(tasks[0].text, "Test task");
+        mock.assert();
+    }
+
+    #[test]
+    fn get_tasks_returns_api_error_on_http_failure() {
+        let mut server = mockito::Server::new();
+        let directory = tempfile::tempdir().unwrap();
+        let client = test_client(&server, &directory);
+        let mock = server
+            .mock("GET", "/v3/tasks/user")
+            .match_query(mockito::Matcher::UrlEncoded("type".into(), "todos".into()))
+            .with_status(500)
+            .with_body("server failure")
+            .expect(1)
+            .create();
+
+        let error = client.get_tasks(Some("todos")).unwrap_err();
+
+        assert!(matches!(error, Error::HabiticaApiError(message)
+            if message.contains("500") && message.contains("server failure")));
+        mock.assert();
+    }
+
+    #[test]
+    fn delete_task_accepts_not_found() {
+        let mut server = mockito::Server::new();
+        let directory = tempfile::tempdir().unwrap();
+        let client = test_client(&server, &directory);
+        let id = Uuid::new_v4();
+        let mock = server
+            .mock("DELETE", format!("/v3/tasks/{id}").as_str())
+            .with_status(404)
+            .expect(1)
+            .create();
+
+        client.delete_task(id).unwrap();
+
+        mock.assert();
     }
 }
