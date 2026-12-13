@@ -29,6 +29,9 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Install git-cliff
         uses: taiki-e/install-action@git-cliff
 
@@ -115,6 +118,9 @@ jobs:
         run: |
           sed -i 's/^version = ".*"/version = "${{ steps.new.outputs.version }}"/' Cargo.toml
 
+      - name: Refresh Cargo.lock
+        run: cargo check
+
       - name: Generate changelog
         run: |
           git cliff --tag v${{ steps.new.outputs.version }} -o CHANGELOG.md
@@ -126,7 +132,7 @@ jobs:
 
       - name: Commit changes
         run: |
-          git add Cargo.toml CHANGELOG.md
+          git add Cargo.toml Cargo.lock CHANGELOG.md
           git commit -m "chore: prepare release ${{ steps.new.outputs.version }}"
 
       - name: Push branch
