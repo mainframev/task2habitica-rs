@@ -13,7 +13,7 @@ use crate::{
 pub fn handle_sync(config: &Config) -> Result<()> {
     let tw_client = TaskwarriorClient::new();
     let h_client = HabiticaClient::new(config)?;
-    let resolver = ConflictResolver::new(config, &tw_client, &h_client);
+    let resolver = ConflictResolver::new(config, &h_client);
 
     println!("Syncing tasks between Taskwarrior and Habitica...\n");
 

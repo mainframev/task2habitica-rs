@@ -3,7 +3,7 @@ use crate::{
     error::Result,
     habitica::{HabiticaClient, HabiticaTask, ScoreDirection, StatsCache},
     sync::converter,
-    taskwarrior::{NotesManager, Task, TaskwarriorClient},
+    taskwarrior::{NotesManager, Task},
 };
 
 /// Result of resolving a conflict between Taskwarrior and Habitica
@@ -17,23 +17,14 @@ pub enum ResolutionAction {
 }
 
 /// Resolve conflicts between Taskwarrior and Habitica tasks
-#[allow(dead_code)]
 pub struct ConflictResolver<'a> {
-    config: &'a Config,
-    tw_client: &'a TaskwarriorClient,
     h_client: &'a HabiticaClient,
     notes_manager: NotesManager<'a>,
 }
 
 impl<'a> ConflictResolver<'a> {
-    pub const fn new(
-        config: &'a Config,
-        tw_client: &'a TaskwarriorClient,
-        h_client: &'a HabiticaClient,
-    ) -> Self {
+    pub const fn new(config: &'a Config, h_client: &'a HabiticaClient) -> Self {
         ConflictResolver {
-            config,
-            tw_client,
             h_client,
             notes_manager: NotesManager::new(config),
         }

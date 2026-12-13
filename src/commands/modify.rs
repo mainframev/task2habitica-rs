@@ -5,7 +5,7 @@ use crate::{
     error::Result,
     habitica::{HabiticaClient, StatsCache},
     sync::{converter, ConflictResolver},
-    taskwarrior::{NotesManager, Task, TaskwarriorClient},
+    taskwarrior::{NotesManager, Task},
 };
 
 /// Handle the 'modify' hook command
@@ -47,9 +47,8 @@ pub fn handle_modify(config: &Config) -> Result<()> {
     }
 
     // Tasks have changed, so we need to sync
-    let tw_client = TaskwarriorClient::new();
     let h_client = HabiticaClient::new(config)?;
-    let resolver = ConflictResolver::new(config, &tw_client, &h_client);
+    let resolver = ConflictResolver::new(config, &h_client);
 
     // Load or create stats cache
     let mut stats_cache = StatsCache::load(&config.stats_cache_path())?
