@@ -11,7 +11,7 @@ Bidirectional sync tool between [Taskwarrior](https://taskwarrior.org) and [Habi
 
 ## Requirements
 
-- Rust 1.70 or higher
+- Rust 1.89 or higher
 - Taskwarrior 3.4.2 or higher
 - Habitica account
 
@@ -20,7 +20,7 @@ Bidirectional sync tool between [Taskwarrior](https://taskwarrior.org) and [Habi
 ### Using Cargo (Recommended)
 
 ```bash
-cargo install task2habitica
+cargo install --locked task2habitica
 task2habitica setup
 ```
 
@@ -38,7 +38,7 @@ The `setup` command will interactively:
 git clone https://github.com/mainframev/task2habitica-rs.git
 
 # Build the release binary
-cargo build --release
+cargo build --release --locked
 
 # Install the binary
 cp target/release/task2habitica /usr/local/bin/
