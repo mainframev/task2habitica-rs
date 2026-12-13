@@ -185,7 +185,10 @@ mod tests {
         cache.update(Some(new_stats), None);
 
         let messages = cache.get_diff_messages();
-        assert!(!messages.is_empty());
+        assert!(
+            !messages.is_empty(),
+            "expected diff messages, got {messages:?}"
+        );
         assert!(messages.iter().any(|m| m.contains("HP")));
         assert!(messages.iter().any(|m| m.contains("MP")));
         assert!(messages.iter().any(|m| m.contains("Exp")));
