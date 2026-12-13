@@ -3,10 +3,24 @@ use std::io::{self, BufRead};
 use crate::{
     config::Config,
     error::Result,
-    habitica::{HabiticaClient, StatsCache},
+    habitica::{HabiticaClient, HabiticaTask, StatsCache},
     sync::{converter, ConflictResolver},
     taskwarrior::{NotesManager, Task, TaskwarriorClient},
 };
+
+/// Whether `old` and `new` differ in any way Habitica cares about.
+/// `modified` is ignored: Taskwarrior bumps it on every change.
+fn habitica_view_changed(old: &Task, new: &Task, note: Option<&str>) -> Result<bool> {
+    let strip = |t: Option<HabiticaTask>| {
+        t.map(|h| HabiticaTask {
+            updated_at: None,
+            ..h
+        })
+    };
+    let old_h = strip(converter::taskwarrior_to_habitica(old, note)?);
+    let new_h = strip(converter::taskwarrior_to_habitica(new, note)?);
+    Ok(old_h != new_h)
+}
 
 /// Handle the 'modify' hook command
 pub fn handle_modify(config: &Config) -> Result<()> {
@@ -35,12 +49,11 @@ pub fn handle_modify(config: &Config) -> Result<()> {
     // Read note content
     let note_content = notes_manager.read_note(&new_task)?;
 
-    // Convert both to Habitica format to compare
-    let old_h_opt = converter::taskwarrior_to_habitica(&old_task, note_content.as_deref())?;
-    let new_h_opt = converter::taskwarrior_to_habitica(&new_task, note_content.as_deref())?;
-
     // If tasks are equivalent and note hasn't changed, just output the new task
-    if old_h_opt == new_h_opt && !note_recently_changed && old_note_annos == new_note_annos {
+    if !habitica_view_changed(&old_task, &new_task, note_content.as_deref())?
+        && !note_recently_changed
+        && old_note_annos == new_note_annos
+    {
         let output_json = serde_json::to_string(&new_task)?;
         println!("{}", output_json);
         return Ok(());
@@ -71,7 +84,73 @@ pub fn handle_modify(config: &Config) -> Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
+    use chrono::Utc;
+
+    use super::*;
+    use crate::taskwarrior::{TaskDifficulty, TaskStatus, TaskType};
+
+    fn test_tw_task() -> Task {
+        Task {
+            uuid: uuid::Uuid::new_v4(),
+            description: "Test task".to_string(),
+            status: TaskStatus::Pending,
+            modified: Some(Utc::now()),
+            due: None,
+            annotations: None,
+            habitica_uuid: Some(uuid::Uuid::new_v4()),
+            habitica_difficulty: Some(TaskDifficulty::Easy),
+            habitica_task_type: Some(TaskType::Todo),
+            extra: serde_json::Map::new(),
+        }
+    }
+
     #[test]
-    fn test_modify_command_exists() {}
+    fn test_modified_only_does_not_change_habitica_view() {
+        let mut old = test_tw_task();
+        let mut new = old.clone();
+        let now = Utc::now();
+        old.modified = Some(now - chrono::Duration::seconds(1));
+        new.modified = Some(now);
+
+        assert!(!habitica_view_changed(&old, &new, None).unwrap());
+    }
+
+    #[test]
+    fn test_description_changes_habitica_view() {
+        let old = test_tw_task();
+        let mut new = old.clone();
+        new.description = "Updated task".to_string();
+
+        assert!(habitica_view_changed(&old, &new, None).unwrap());
+    }
+
+    #[test]
+    fn test_completion_changes_habitica_view() {
+        let old = test_tw_task();
+        let mut new = old.clone();
+        new.status = TaskStatus::Completed;
+
+        assert!(habitica_view_changed(&old, &new, None).unwrap());
+    }
+
+    #[test]
+    fn test_deletion_changes_habitica_view() {
+        let old = test_tw_task();
+        let mut new = old.clone();
+        new.status = TaskStatus::Deleted;
+
+        assert!(habitica_view_changed(&old, &new, None).unwrap());
+    }
+
+    #[test]
+    fn test_extra_only_does_not_change_habitica_view() {
+        let old = test_tw_task();
+        let mut new = old.clone();
+        new.extra
+            .insert("tags".to_string(), serde_json::json!(["x"]));
+
+        assert!(!habitica_view_changed(&old, &new, None).unwrap());
+    }
 }
