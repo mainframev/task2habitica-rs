@@ -33,11 +33,21 @@ impl ScoreDirection {
 pub struct HabiticaClient {
     client: Client,
     base_url: String,
+    min_interval: Duration,
 }
 
 impl HabiticaClient {
     /// Create a new Habitica client with credentials from config
     pub fn new(config: &Config) -> Result<Self> {
+        Self::with_base_url(config, "https://habitica.com/api", Duration::from_secs(1))
+    }
+
+    /// Create a Habitica client with a custom API base URL and request interval
+    pub fn with_base_url(
+        config: &Config,
+        base_url: impl Into<String>,
+        min_interval: Duration,
+    ) -> Result<Self> {
         let mut headers = HeaderMap::new();
 
         headers.insert(
@@ -63,13 +73,16 @@ impl HabiticaClient {
 
         Ok(HabiticaClient {
             client,
-            base_url: "https://habitica.com/api".to_string(),
+            base_url: base_url.into(),
+            min_interval,
         })
     }
 
-    /// Rate limiting: wait 1 second between requests
+    /// Rate limiting: wait the configured interval before each request
     fn rate_limit(&self) {
-        thread::sleep(Duration::from_secs(1));
+        if !self.min_interval.is_zero() {
+            thread::sleep(self.min_interval);
+        }
     }
 
     /// Get all tasks of a specific type
