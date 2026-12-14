@@ -38,7 +38,17 @@ jobs:
         run: cargo fmt -- --check
 
       - name: Run clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+  msrv:
+    name: MSRV
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.89"
+      - run: cargo check --locked --all-targets
 
   test:
     name: Test
@@ -50,10 +60,10 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Run tests
-        run: cargo test --all-features
+        run: cargo test --all-features --locked
 
       - name: Build release
-        run: cargo build --release
+        run: cargo build --release --locked
 
   build-multi-platform:
     name: Build (${{ matrix.os }})
@@ -68,7 +78,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Upload artifact
         uses: actions/upload-artifact@v6
