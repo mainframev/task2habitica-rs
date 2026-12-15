@@ -58,7 +58,7 @@ fn set_sync_env() {
     env::set_var("TASK2HABITICA_RUNNING", "1");
 }
 
-fn passthrough(skip_first: bool) -> Result<(), Error> {
+fn passthrough(skip_first: bool) {
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
     if skip_first {
@@ -67,7 +67,6 @@ fn passthrough(skip_first: bool) -> Result<(), Error> {
     if let Some(Ok(line)) = lines.next() {
         println!("{}", line);
     }
-    Ok(())
 }
 
 fn run() -> Result<(), Error> {
@@ -79,8 +78,14 @@ fn run() -> Result<(), Error> {
 
     if is_sync_running() {
         match &cli.command {
-            Commands::Add { .. } => return passthrough(false),
-            Commands::Modify { .. } => return passthrough(true),
+            Commands::Add { .. } => {
+                passthrough(false);
+                return Ok(());
+            }
+            Commands::Modify { .. } => {
+                passthrough(true);
+                return Ok(());
+            }
             _ => {}
         }
     }
