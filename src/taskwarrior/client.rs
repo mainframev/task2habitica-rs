@@ -56,7 +56,7 @@ impl TaskwarriorClient {
         let task_json = serde_json::to_string(task)?;
 
         let output = Command::new("task")
-            .args(["import", "-"])
+            .args(["rc.hooks=off", "import", "-"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
