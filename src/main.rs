@@ -5,7 +5,11 @@ use std::{
 };
 
 use clap::{Parser, Subcommand};
-use task2habitica::{commands, Config, Error};
+use task2habitica::{
+    commands,
+    config::{HookArgs, STATS_CACHE_FILENAME},
+    Config, Error,
+};
 
 #[derive(Parser)]
 #[command(name = "task2habitica")]
@@ -81,6 +85,14 @@ fn run() -> Result<(), Error> {
         }
     }
 
+    if let Commands::Exit { hook_args } = &cli.command {
+        let data_location = match HookArgs::parse(hook_args).data {
+            Some(data) => data,
+            None => Config::data_location()?,
+        };
+        return commands::handle_exit(&data_location.join(STATS_CACHE_FILENAME));
+    }
+
     let config = Config::load(cli.verbose)?;
 
     match cli.command {
@@ -92,16 +104,12 @@ fn run() -> Result<(), Error> {
             commands::handle_modify(&config)?;
         }
 
-        Commands::Exit { .. } => {
-            commands::handle_exit(&config)?;
-        }
-
         Commands::Sync => {
             set_sync_env();
             commands::handle_sync(&config)?;
         }
 
-        Commands::Setup => {
+        Commands::Setup | Commands::Exit { .. } => {
             unreachable!()
         }
     }

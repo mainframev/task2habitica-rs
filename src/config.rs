@@ -2,6 +2,8 @@ use std::{env, path::PathBuf, process::Command};
 
 use crate::error::{Error, Result};
 
+pub const STATS_CACHE_FILENAME: &str = "cached_habitica_stats.json";
+
 /// Taskwarrior metadata forwarded by hook scripts.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct HookArgs {
@@ -71,8 +73,7 @@ impl Config {
             Self::get_taskrc_value_or_default("rc.tasknote.extension", ".txt")?;
 
         // Get data directory
-        let data_location_str = Self::get_taskrc_value("rc.data.location")?;
-        let data_location = Self::expand_path(&data_location_str)?;
+        let data_location = Self::data_location()?;
 
         Ok(Config {
             habitica_user_id,
@@ -87,7 +88,13 @@ impl Config {
 
     /// Get the path to the stats cache file
     pub fn stats_cache_path(&self) -> PathBuf {
-        self.data_location.join("cached_habitica_stats.json")
+        self.data_location.join(STATS_CACHE_FILENAME)
+    }
+
+    /// Resolve the Taskwarrior data directory without loading credentials.
+    pub fn data_location() -> Result<PathBuf> {
+        let data_location = Self::get_taskrc_value("rc.data.location")?;
+        Self::expand_path(&data_location)
     }
 
     /// Check if Taskwarrior version is compatible
