@@ -22,13 +22,22 @@ struct Cli {
 enum Commands {
     /// Reads new task JSON from stdin, creates it on Habitica, and outputs
     /// updated JSON with Habitica UUID
-    Add,
+    Add {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+        hook_args: Vec<String>,
+    },
     /// Reads old/new task JSON from stdin, syncs changes to Habitica, and
     /// outputs updated JSON
-    Modify,
+    Modify {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+        hook_args: Vec<String>,
+    },
     /// Displays accumulated Habitica stat changes (XP, gold, level) and clears
     /// the stats cache
-    Exit,
+    Exit {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+        hook_args: Vec<String>,
+    },
     /// Performs bidirectional sync: pushes unlinked tasks to Habitica, pulls
     /// new Habitica tasks, and resolves conflicts by modification time
     Sync,
@@ -65,9 +74,9 @@ fn run() -> Result<(), Error> {
     }
 
     if is_sync_running() {
-        match cli.command {
-            Commands::Add => return passthrough(false),
-            Commands::Modify => return passthrough(true),
+        match &cli.command {
+            Commands::Add { .. } => return passthrough(false),
+            Commands::Modify { .. } => return passthrough(true),
             _ => {}
         }
     }
@@ -75,15 +84,15 @@ fn run() -> Result<(), Error> {
     let config = Config::load(cli.verbose)?;
 
     match cli.command {
-        Commands::Add => {
+        Commands::Add { .. } => {
             commands::handle_add(&config)?;
         }
 
-        Commands::Modify => {
+        Commands::Modify { .. } => {
             commands::handle_modify(&config)?;
         }
 
-        Commands::Exit => {
+        Commands::Exit { .. } => {
             commands::handle_exit(&config)?;
         }
 
@@ -104,5 +113,38 @@ fn main() {
     if let Err(err) = run() {
         eprintln!("Error: {}", err);
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hook_commands_accept_metadata_and_old_scripts() {
+        for command in ["add", "modify", "exit"] {
+            assert!(Cli::try_parse_from(["task2habitica", command]).is_ok());
+            let cli = Cli::try_parse_from([
+                "task2habitica",
+                command,
+                "api:2",
+                "args:task 1 annotate hello",
+                "command:annotate",
+                "rc:/path/taskrc",
+                "data:/path with spaces/data",
+                "version:3.4.2",
+                "--unknown",
+            ])
+            .expect("hook arguments should be accepted");
+            let (Commands::Add { hook_args }
+            | Commands::Modify { hook_args }
+            | Commands::Exit { hook_args }) = cli.command
+            else {
+                panic!("expected hook command");
+            };
+            assert_eq!(hook_args.len(), 7);
+            assert_eq!(hook_args[4], "data:/path with spaces/data");
+            assert_eq!(hook_args[6], "--unknown");
+        }
     }
 }

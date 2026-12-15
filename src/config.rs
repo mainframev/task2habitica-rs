@@ -2,6 +2,28 @@ use std::{env, path::PathBuf, process::Command};
 
 use crate::error::{Error, Result};
 
+/// Taskwarrior metadata forwarded by hook scripts.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct HookArgs {
+    pub data: Option<PathBuf>,
+    pub version: Option<String>,
+}
+
+impl HookArgs {
+    /// Read known metadata tokens, ignoring other hook arguments.
+    pub fn parse(args: &[String]) -> Self {
+        let mut hook_args = Self::default();
+        for arg in args {
+            if let Some(data) = arg.strip_prefix("data:") {
+                hook_args.data = Some(PathBuf::from(data));
+            } else if let Some(version) = arg.strip_prefix("version:") {
+                hook_args.version = Some(version.to_string());
+            }
+        }
+        hook_args
+    }
+}
+
 /// Configuration loaded from .taskrc and environment
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -155,6 +177,46 @@ impl Config {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_hook_args() {
+        let args = [
+            "api:2",
+            "args:task 1 annotate hello",
+            "command:annotate",
+            "rc:/path/taskrc",
+            "data:/path/data",
+            "version:3.4.2",
+        ]
+        .map(str::to_string);
+        assert_eq!(
+            HookArgs::parse(&args),
+            HookArgs {
+                data: Some(PathBuf::from("/path/data")),
+                version: Some("3.4.2".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn test_hook_args_empty() {
+        assert_eq!(HookArgs::parse(&[]), HookArgs::default());
+    }
+
+    #[test]
+    fn test_hook_args_path_with_spaces() {
+        let args = ["data:/path with spaces/task".to_string()];
+        assert_eq!(
+            HookArgs::parse(&args).data,
+            Some(PathBuf::from("/path with spaces/task"))
+        );
+    }
+
+    #[test]
+    fn test_hook_args_unknown_tokens() {
+        let args = ["unknown:value".to_string(), "--unknown".to_string()];
+        assert_eq!(HookArgs::parse(&args), HookArgs::default());
+    }
 
     #[test]
     fn test_expand_path() {
