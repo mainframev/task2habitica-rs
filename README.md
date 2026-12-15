@@ -95,6 +95,8 @@ uda.habitica_task_type.values=daily,todo
 
 #### Hook Scripts
 
+Existing users: re-run `task2habitica setup` and accept the hook overwrite prompts to install faster hooks.
+
 The setup command installs hook scripts to your Taskwarrior hooks directory. This
 location differs between Taskwarrior versions, so resolve it from your own config
 instead of assuming a fixed path:
