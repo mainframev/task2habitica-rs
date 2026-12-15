@@ -1,4 +1,8 @@
-use std::{env, process};
+use std::{
+    env,
+    io::{self, BufRead},
+    process,
+};
 
 use clap::{Parser, Subcommand};
 use task2habitica::{commands, Config, Error};
@@ -41,6 +45,18 @@ fn set_sync_env() {
     env::set_var("TASK2HABITICA_RUNNING", "1");
 }
 
+fn passthrough(skip_first: bool) -> Result<(), Error> {
+    let stdin = io::stdin();
+    let mut lines = stdin.lock().lines();
+    if skip_first {
+        let _ = lines.next();
+    }
+    if let Some(Ok(line)) = lines.next() {
+        println!("{}", line);
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), Error> {
     let cli = Cli::parse();
 
@@ -48,33 +64,22 @@ fn run() -> Result<(), Error> {
         return commands::handle_setup();
     }
 
+    if is_sync_running() {
+        match cli.command {
+            Commands::Add => return passthrough(false),
+            Commands::Modify => return passthrough(true),
+            _ => {}
+        }
+    }
+
     let config = Config::load(cli.verbose)?;
 
     match cli.command {
         Commands::Add => {
-            if is_sync_running() {
-                use std::io::{self, BufRead};
-                let stdin = io::stdin();
-                let mut lines = stdin.lock().lines();
-                if let Some(Ok(line)) = lines.next() {
-                    println!("{}", line);
-                }
-                return Ok(());
-            }
             commands::handle_add(&config)?;
         }
 
         Commands::Modify => {
-            if is_sync_running() {
-                use std::io::{self, BufRead};
-                let stdin = io::stdin();
-                let mut lines = stdin.lock().lines();
-                let _ = lines.next(); // Skip old task
-                if let Some(Ok(line)) = lines.next() {
-                    println!("{}", line);
-                }
-                return Ok(());
-            }
             commands::handle_modify(&config)?;
         }
 
