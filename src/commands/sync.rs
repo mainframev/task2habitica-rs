@@ -6,7 +6,7 @@ use crate::{
     config::Config,
     error::Result,
     habitica::{HabiticaClient, StatsCache},
-    sync::{ConflictResolver, ResolutionAction},
+    sync::{converter, ConflictResolver, ResolutionAction},
     taskwarrior::{TaskStatus, TaskStore, TaskwarriorClient},
 };
 
@@ -140,7 +140,8 @@ pub fn run_sync(
                         println!("    Action: Taskwarrior task is most recently modified. Updating on Habitica.");
 
                         let mut stats_cache = Some(StatsCache::new(current_stats.clone()));
-                        let old_tw = resolver.pull_from_habitica(h_task, Some(tw_task))?;
+                        // The old view must not touch the local note file.
+                        let old_tw = converter::habitica_to_taskwarrior(h_task, Some(tw_task))?;
                         let updated_tw =
                             resolver.modify_on_habitica(&old_tw, tw_task, &mut stats_cache)?;
                         tw_client.import(&updated_tw)?;
@@ -286,6 +287,70 @@ mod tests {
             "id": id, "text": "Test task", "notes": "", "type": "todo",
             "priority": 1, "completed": false, "updatedAt": "2026-01-01T00:00:00Z"
         }])
+    }
+
+    fn assert_taskwarrior_winner_preserves_local_note(remote_note: &str) {
+        let mut server = mockito::Server::new();
+        let directory = tempfile::tempdir().unwrap();
+        let config = test_config(&directory);
+        let client = HabiticaClient::with_base_url(&config, server.url(), Duration::ZERO).unwrap();
+        let id = Uuid::new_v4();
+        let now = chrono::Utc::now();
+        let mut task = linked_task(id, TaskStatus::Pending);
+        task.description = "new text".to_string();
+        task.modified = Some(now);
+        let notes_manager = crate::taskwarrior::NotesManager::new(&config);
+        notes_manager.write_note(&task, "local note").unwrap();
+        let note_path = notes_manager.note_path(&task);
+        let store = test_store(vec![task.clone()]);
+        let mocks = mock_sync_reads(
+            &mut server,
+            serde_json::json!([{
+                "id": id, "text": "old text", "notes": remote_note, "type": "todo",
+                "priority": 1, "completed": false,
+                "updatedAt": now - chrono::Duration::days(1)
+            }]),
+        );
+        let update = server
+            .mock("PUT", format!("/v3/tasks/{id}").as_str())
+            .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+                "text": "new text", "notes": "local note"
+            })))
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                serde_json::json!({
+                    "success": true,
+                    "data": {
+                        "id": id, "text": "new text", "notes": "local note", "type": "todo",
+                        "priority": 1, "completed": false, "updatedAt": now
+                    }
+                })
+                .to_string(),
+            )
+            .expect(1)
+            .create();
+
+        run_sync(&config, &store, &client).unwrap();
+
+        assert_eq!(std::fs::read_to_string(note_path).unwrap(), "local note");
+        let imported = store.imported.borrow();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0], task);
+        update.assert();
+        for mock in mocks {
+            mock.assert();
+        }
+    }
+
+    #[test]
+    fn taskwarrior_winner_does_not_overwrite_local_note() {
+        assert_taskwarrior_winner_preserves_local_note("remote note");
+    }
+
+    #[test]
+    fn taskwarrior_winner_does_not_delete_local_note_when_remote_note_is_empty() {
+        assert_taskwarrior_winner_preserves_local_note("");
     }
 
     #[test]
