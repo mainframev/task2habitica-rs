@@ -1,7 +1,11 @@
-use std::{thread, time::Duration};
+use std::{
+    cell::Cell,
+    thread,
+    time::{Duration, Instant},
+};
 
 use reqwest::{
-    blocking::Client,
+    blocking::{Client, RequestBuilder, Response},
     header::{HeaderMap, HeaderValue},
 };
 use serde::Deserialize;
@@ -12,6 +16,8 @@ use crate::{
     error::{Error, Result},
     habitica::task::{HabiticaResponse, HabiticaTask, ResponseWithStats, UserStats},
 };
+
+const MAX_RETRIES: u32 = 3;
 
 /// Direction for scoring a task
 #[derive(Debug, Clone, Copy)]
@@ -34,6 +40,8 @@ pub struct HabiticaClient {
     client: Client,
     base_url: String,
     min_interval: Duration,
+    last_request: Cell<Option<Instant>>,
+    retry_sleep: bool,
 }
 
 impl HabiticaClient {
@@ -75,20 +83,53 @@ impl HabiticaClient {
             client,
             base_url: base_url.into(),
             min_interval,
+            last_request: Cell::new(None),
+            retry_sleep: true,
         })
     }
 
-    /// Rate limiting: wait the configured interval before each request
+    /// Keep a minimum interval between request starts, without delaying the first
     fn rate_limit(&self) {
-        if !self.min_interval.is_zero() {
-            thread::sleep(self.min_interval);
+        if let Some(last_request) = self.last_request.get() {
+            if let Some(wait) = self.min_interval.checked_sub(last_request.elapsed()) {
+                thread::sleep(wait);
+            }
+        }
+        self.last_request.set(Some(Instant::now()));
+    }
+
+    fn send(&self, request: &RequestBuilder) -> Result<Response> {
+        let mut attempt = 0;
+        loop {
+            self.rate_limit();
+            let request = request
+                .try_clone()
+                .ok_or_else(|| Error::custom("request body is not clonable"))?;
+            let response = request.send()?;
+            if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS || attempt >= MAX_RETRIES
+            {
+                return Ok(response);
+            }
+
+            attempt += 1;
+            let wait = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .map_or(
+                    Duration::from_secs(5 * u64::from(attempt)),
+                    Duration::from_secs,
+                )
+                .min(Duration::from_secs(60));
+            if self.retry_sleep {
+                thread::sleep(wait);
+            }
         }
     }
 
     /// Get all tasks of a specific type
     pub fn get_tasks(&self, task_type: Option<&str>) -> Result<Vec<HabiticaTask>> {
-        self.rate_limit();
-
         let url = format!("{}/v3/tasks/user", self.base_url);
         let mut request = self.client.get(&url);
 
@@ -96,7 +137,7 @@ impl HabiticaClient {
             request = request.query(&[("type", type_param)]);
         }
 
-        let response = request.send()?;
+        let response = self.send(&request)?;
 
         if !response.status().is_success() {
             return Err(Error::HabiticaApiError(format!(
@@ -140,10 +181,8 @@ impl HabiticaClient {
         &self,
         task: &HabiticaTask,
     ) -> Result<(HabiticaTask, Option<UserStats>, Option<String>)> {
-        self.rate_limit();
-
         let url = format!("{}/v3/tasks/user", self.base_url);
-        let response = self.client.post(&url).json(task).send()?;
+        let response = self.send(&self.client.post(&url).json(task))?;
 
         if !response.status().is_success() {
             return Err(Error::HabiticaApiError(format!(
@@ -177,10 +216,8 @@ impl HabiticaClient {
         task_id: Uuid,
         task: &HabiticaTask,
     ) -> Result<(HabiticaTask, Option<UserStats>, Option<String>)> {
-        self.rate_limit();
-
         let url = format!("{}/v3/tasks/{}", self.base_url, task_id);
-        let response = self.client.put(&url).json(task).send()?;
+        let response = self.send(&self.client.put(&url).json(task))?;
 
         if !response.status().is_success() {
             return Err(Error::HabiticaApiError(format!(
@@ -210,10 +247,8 @@ impl HabiticaClient {
 
     /// Delete a task from Habitica
     pub fn delete_task(&self, task_id: Uuid) -> Result<()> {
-        self.rate_limit();
-
         let url = format!("{}/v3/tasks/{}", self.base_url, task_id);
-        let response = self.client.delete(&url).send()?;
+        let response = self.send(&self.client.delete(&url))?;
 
         // Treat 404 as success - task already doesn't exist
         if response.status() == reqwest::StatusCode::NOT_FOUND {
@@ -247,15 +282,13 @@ impl HabiticaClient {
         task_id: Uuid,
         direction: ScoreDirection,
     ) -> Result<(Option<UserStats>, Option<String>)> {
-        self.rate_limit();
-
         let url = format!(
             "{}/v3/tasks/{}/score/{}",
             self.base_url,
             task_id,
             direction.as_str()
         );
-        let response = self.client.post(&url).body("").send()?;
+        let response = self.send(&self.client.post(&url).body(""))?;
 
         // Treat 404 as success with no stats update - task already doesn't exist
         if response.status() == reqwest::StatusCode::NOT_FOUND {
@@ -291,10 +324,8 @@ impl HabiticaClient {
 
     /// Get user stats
     pub fn get_user_stats(&self) -> Result<UserStats> {
-        self.rate_limit();
-
         let url = format!("{}/v4/user", self.base_url);
-        let response = self.client.get(&url).send()?;
+        let response = self.send(&self.client.get(&url))?;
 
         if !response.status().is_success() {
             return Err(Error::HabiticaApiError(format!(
@@ -342,7 +373,10 @@ mod tests {
             data_location: directory.path().to_path_buf(),
             verbose: false,
         };
-        HabiticaClient::with_base_url(&config, server.url(), Duration::ZERO).unwrap()
+        let mut client =
+            HabiticaClient::with_base_url(&config, server.url(), Duration::ZERO).unwrap();
+        client.retry_sleep = false;
+        client
     }
 
     #[test]
@@ -420,5 +454,146 @@ mod tests {
         client.delete_task(id).unwrap();
 
         mock.assert();
+    }
+
+    #[test]
+    fn get_user_stats_retries_rate_limits() {
+        let mut server = mockito::Server::new();
+        let directory = tempfile::tempdir().unwrap();
+        let client = test_client(&server, &directory);
+        let limited = server
+            .mock("GET", "/v4/user")
+            .with_status(429)
+            .with_header("retry-after", "0")
+            .expect(2)
+            .create();
+        let success = server
+            .mock("GET", "/v4/user")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{"success":true,"data":{"stats":{"hp":50,"mp":30,"exp":10,"gp":5,"lvl":2}}}"#,
+            )
+            .expect(1)
+            .create();
+
+        assert_eq!(client.get_user_stats().unwrap().lvl, 2);
+
+        limited.assert();
+        success.assert();
+    }
+
+    #[test]
+    fn get_user_stats_stops_after_three_retries() {
+        for retry_after in [None, Some("invalid"), Some("0")] {
+            let mut server = mockito::Server::new();
+            let directory = tempfile::tempdir().unwrap();
+            let client = test_client(&server, &directory);
+            let mut mock = server
+                .mock("GET", "/v4/user")
+                .with_status(429)
+                .with_body("rate limited")
+                .expect(4);
+            if let Some(value) = retry_after {
+                mock = mock.with_header("retry-after", value);
+            }
+            let mock = mock.create();
+
+            let error = client.get_user_stats().unwrap_err();
+
+            assert!(matches!(error, Error::HabiticaApiError(message)
+                if message.contains("429") && message.contains("rate limited")));
+            mock.assert();
+        }
+    }
+
+    #[test]
+    fn requests_wait_only_for_the_remaining_interval() {
+        let mut server = mockito::Server::new();
+        let directory = tempfile::tempdir().unwrap();
+        let mut client = test_client(&server, &directory);
+        client.min_interval = Duration::from_millis(200);
+        let mock = server
+            .mock("GET", "/v4/user")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(
+                r#"{"success":true,"data":{"stats":{"hp":50,"mp":30,"exp":10,"gp":5,"lvl":2}}}"#,
+            )
+            .expect(3)
+            .create();
+
+        let start = Instant::now();
+        client.get_user_stats().unwrap();
+        assert!(start.elapsed() < Duration::from_millis(150));
+        client.get_user_stats().unwrap();
+        assert!(start.elapsed() >= client.min_interval);
+
+        client.last_request.set(Some(
+            Instant::now().checked_sub(client.min_interval).unwrap(),
+        ));
+        let start = Instant::now();
+        client.get_user_stats().unwrap();
+        assert!(start.elapsed() < Duration::from_millis(150));
+        mock.assert();
+    }
+
+    #[test]
+    fn task_requests_preserve_bodies_when_retried() {
+        let mut server = mockito::Server::new();
+        let directory = tempfile::tempdir().unwrap();
+        let client = test_client(&server, &directory);
+        let id = Uuid::new_v4();
+        let task_json = serde_json::json!({
+            "id": id, "text": "Test task", "notes": "", "type": "todo",
+            "priority": 1.0, "completed": false
+        });
+        let task: HabiticaTask = serde_json::from_value(task_json.clone()).unwrap();
+
+        for (method, path, body) in [
+            (
+                "POST",
+                "/v3/tasks/user".to_string(),
+                Some(task_json.clone()),
+            ),
+            ("PUT", format!("/v3/tasks/{id}"), Some(task_json)),
+            ("DELETE", format!("/v3/tasks/{id}"), None),
+            ("POST", format!("/v3/tasks/{id}/score/up"), None),
+        ] {
+            let body = body.map_or_else(
+                || mockito::Matcher::Exact(String::new()),
+                mockito::Matcher::Json,
+            );
+            let limited = server
+                .mock(method, path.as_str())
+                .match_body(body.clone())
+                .with_status(429)
+                .with_header("retry-after", "0")
+                .expect(1)
+                .create();
+            let success = server
+                .mock(method, path.as_str())
+                .match_body(body)
+                .with_status(200)
+                .with_header("content-type", "application/json")
+                .with_body(serde_json::json!({"success": true, "data": task}).to_string())
+                .expect(1)
+                .create();
+
+            match method {
+                "PUT" => {
+                    client.update_task(id, &task).unwrap();
+                }
+                "DELETE" => client.delete_task(id).unwrap(),
+                _ if path.ends_with("/score/up") => {
+                    client.score_task(id, ScoreDirection::Up).unwrap();
+                }
+                _ => {
+                    client.create_task(&task).unwrap();
+                }
+            }
+            limited.assert();
+            success.assert();
+        }
     }
 }
