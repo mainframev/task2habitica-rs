@@ -27,7 +27,11 @@ enum Commands {
     Exit,
     /// Performs bidirectional sync: pushes unlinked tasks to Habitica, pulls
     /// new Habitica tasks, and resolves conflicts by modification time
-    Sync,
+    Sync {
+        /// Allow removing many linked tasks at once (see README)
+        #[arg(long)]
+        force: bool,
+    },
     /// Interactive wizard that installs Taskwarrior hooks, configures UDAs, and
     /// prompts for Habitica API credentials
     Setup,
@@ -82,9 +86,9 @@ fn run() -> Result<(), Error> {
             commands::handle_exit(&config)?;
         }
 
-        Commands::Sync => {
+        Commands::Sync { force } => {
             set_sync_env();
-            commands::handle_sync(&config)?;
+            commands::handle_sync(&config, force)?;
         }
 
         Commands::Setup => {
