@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 if command -v task2habitica >/dev/null; then
-    task2habitica modify
+    task2habitica modify "$@"
 else
     read -r _
     read -r new_task
