@@ -93,7 +93,12 @@ fn run() -> Result<(), Error> {
         return commands::handle_exit(&data_location.join(STATS_CACHE_FILENAME));
     }
 
-    let config = Config::load(cli.verbose)?;
+    let config = match &cli.command {
+        Commands::Add { hook_args } | Commands::Modify { hook_args } => {
+            Config::load_with(cli.verbose, &HookArgs::parse(hook_args))?
+        }
+        _ => Config::load(cli.verbose)?,
+    };
 
     match cli.command {
         Commands::Add { .. } => {

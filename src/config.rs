@@ -41,14 +41,22 @@ pub struct Config {
 impl Config {
     /// Load configuration from Taskwarrior's config
     pub fn load(verbose: bool) -> Result<Self> {
-        // Check if Taskwarrior is installed
-        let version_output = Command::new("task")
-            .arg("--version")
-            .output()
-            .map_err(|_| Error::TaskwarriorNotFound)?;
+        Self::load_with(verbose, &HookArgs::default())
+    }
 
-        let version_str = String::from_utf8_lossy(&version_output.stdout);
-        Self::check_version(&version_str)?;
+    /// Load configuration, reusing metadata supplied by Taskwarrior hooks.
+    pub fn load_with(verbose: bool, hook_args: &HookArgs) -> Result<Self> {
+        if let Some(version) = &hook_args.version {
+            Self::check_version(version)?;
+        } else {
+            let version_output = Command::new("task")
+                .arg("--version")
+                .output()
+                .map_err(|_| Error::TaskwarriorNotFound)?;
+
+            let version_str = String::from_utf8_lossy(&version_output.stdout);
+            Self::check_version(&version_str)?;
+        }
 
         // Read Habitica credentials (env vars take precedence over .taskrc)
         let habitica_user_id =
@@ -73,7 +81,10 @@ impl Config {
             Self::get_taskrc_value_or_default("rc.tasknote.extension", ".txt")?;
 
         // Get data directory
-        let data_location = Self::data_location()?;
+        let data_location = match &hook_args.data {
+            Some(data) => data.clone(),
+            None => Self::data_location()?,
+        };
 
         Ok(Config {
             habitica_user_id,
@@ -184,6 +195,12 @@ impl Config {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_check_version() {
+        assert!(Config::check_version("3.4.2").is_ok());
+        assert!(Config::check_version("2.4.0").is_err());
+    }
 
     #[test]
     fn test_hook_args() {
