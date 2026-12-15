@@ -44,7 +44,11 @@ enum Commands {
     },
     /// Performs bidirectional sync: pushes unlinked tasks to Habitica, pulls
     /// new Habitica tasks, and resolves conflicts by modification time
-    Sync,
+    Sync {
+        /// Allow removing many linked tasks at once (see README)
+        #[arg(long)]
+        force: bool,
+    },
     /// Interactive wizard that installs Taskwarrior hooks, configures UDAs, and
     /// prompts for Habitica API credentials
     Setup,
@@ -114,9 +118,9 @@ fn run() -> Result<(), Error> {
             commands::handle_modify(&config)?;
         }
 
-        Commands::Sync => {
+        Commands::Sync { force } => {
             set_sync_env();
-            commands::handle_sync(&config)?;
+            commands::handle_sync(&config, force)?;
         }
 
         Commands::Setup | Commands::Exit { .. } => {
@@ -137,6 +141,18 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sync_force_remains_opt_in() {
+        let cli = Cli::try_parse_from(["task2habitica", "sync"]).expect("sync command");
+        assert!(matches!(cli.command, Commands::Sync { force: false }));
+
+        let cli =
+            Cli::try_parse_from(["task2habitica", "sync", "--force"]).expect("forced sync command");
+        assert!(matches!(cli.command, Commands::Sync { force: true }));
+
+        assert!(Cli::try_parse_from(["task2habitica", "sync", "--unknown"]).is_err());
+    }
 
     #[test]
     fn hook_commands_accept_metadata_and_old_scripts() {

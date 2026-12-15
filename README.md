@@ -154,6 +154,10 @@ To manually sync all tasks:
 task2habitica sync
 ```
 
+Sync stops without changes if Habitica's task list is empty and an open linked task would be removed, or if at least five and more than half of open linked tasks would be removed.
+This protects against deleting Taskwarrior tasks when Habitica's list looks wrong or the credentials point to another account.
+Check `HABITICA_USER_ID` and your Habitica tasks before using `task2habitica sync --force` to override this guard.
+
 This is useful when:
 
 - You've added tasks on Habitica and want to import them

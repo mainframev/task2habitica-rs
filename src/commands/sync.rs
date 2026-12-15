@@ -4,16 +4,16 @@ use uuid::Uuid;
 
 use crate::{
     config::Config,
-    error::Result,
+    error::{Error, Result},
     habitica::{HabiticaClient, StatsCache},
     sync::{converter, ConflictResolver, ResolutionAction},
     taskwarrior::{TaskStatus, TaskStore, TaskwarriorClient},
 };
 
-pub fn handle_sync(config: &Config) -> Result<()> {
+pub fn handle_sync(config: &Config, force: bool) -> Result<()> {
     let tw_client = TaskwarriorClient::new();
     let h_client = HabiticaClient::new(config)?;
-    run_sync(config, &tw_client, &h_client)
+    run_sync(config, &tw_client, &h_client, force)
 }
 
 /// Sync tasks using the supplied task store and Habitica client
@@ -21,6 +21,7 @@ pub fn run_sync(
     config: &Config,
     tw_client: &impl TaskStore,
     h_client: &HabiticaClient,
+    force: bool,
 ) -> Result<()> {
     let resolver = ConflictResolver::new(config, h_client);
 
@@ -33,6 +34,42 @@ pub fn run_sync(
 
     // Get current user stats
     let mut current_stats = h_client.get_user_stats()?;
+
+    // Check linked tasks before either sync phase can make changes.
+    let h_tasks_map: HashMap<Uuid, _> = h_tasks
+        .iter()
+        .filter_map(|t| t.id.map(|id| (id, t)))
+        .collect();
+
+    let tw_synced_map: HashMap<Uuid, _> = tw_synced
+        .iter()
+        .filter_map(|t| t.habitica_uuid.map(|id| (id, t)))
+        .collect();
+
+    let linked_open = tw_synced
+        .iter()
+        .filter(|t| !matches!(t.status, TaskStatus::Completed | TaskStatus::Deleted))
+        .count();
+    let would_remove = tw_synced
+        .iter()
+        .filter(|t| !matches!(t.status, TaskStatus::Completed | TaskStatus::Deleted))
+        .filter(|t| {
+            t.habitica_uuid
+                .is_some_and(|id| !h_tasks_map.contains_key(&id))
+        })
+        .count();
+
+    if !force
+        && ((h_tasks_map.is_empty() && would_remove > 0)
+            || (would_remove >= 5 && would_remove * 2 > linked_open))
+    {
+        return Err(Error::SyncConflict(format!(
+            "Refusing to remove {would_remove} of {linked_open} open linked tasks. \
+             Nothing was changed, including in the removal phase. \
+             Check HABITICA_USER_ID and your Habitica task list, then use --force \
+             to allow these removals."
+        )));
+    }
 
     // Handle tasks that only exist in Taskwarrior
     for tw_task in tw_only {
@@ -54,17 +91,6 @@ pub fn run_sync(
             }
         }
     }
-
-    // Create maps for efficient lookup
-    let h_tasks_map: HashMap<Uuid, _> = h_tasks
-        .iter()
-        .filter_map(|t| t.id.map(|id| (id, t)))
-        .collect();
-
-    let tw_synced_map: HashMap<Uuid, _> = tw_synced
-        .iter()
-        .filter_map(|t| t.habitica_uuid.map(|id| (id, t)))
-        .collect();
 
     // Get all unique Habitica UUIDs
     let mut all_h_uuids: Vec<Uuid> = h_tasks_map.keys().copied().collect();
@@ -176,7 +202,7 @@ pub fn run_sync(
 mod tests {
     use std::{cell::RefCell, time::Duration};
 
-    use crate::{error::Error, taskwarrior::Task};
+    use crate::taskwarrior::Task;
 
     use super::*;
 
@@ -331,7 +357,7 @@ mod tests {
             .expect(1)
             .create();
 
-        run_sync(&config, &store, &client).unwrap();
+        run_sync(&config, &store, &client, false).unwrap();
 
         assert_eq!(std::fs::read_to_string(note_path).unwrap(), "local note");
         let imported = store.imported.borrow();
@@ -353,6 +379,137 @@ mod tests {
         assert_taskwarrior_winner_preserves_local_note("");
     }
 
+    fn todos(tasks: &[Task]) -> serde_json::Value {
+        serde_json::Value::Array(
+            tasks
+                .iter()
+                .map(|task| todo(task.habitica_uuid.unwrap())[0].clone())
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn empty_habitica_list_refuses_sync_before_any_writes() {
+        let mut server = mockito::Server::new();
+        let directory = tempfile::tempdir().unwrap();
+        let config = test_config(&directory);
+        let client = HabiticaClient::with_base_url(&config, server.url(), Duration::ZERO).unwrap();
+        let mocks = mock_sync_reads(&mut server, serde_json::json!([]));
+        let create = server.mock("POST", "/v3/tasks/user").expect(0).create();
+        let linked = linked_task(Uuid::new_v4(), TaskStatus::Pending);
+        let mut unlinked = linked.clone();
+        unlinked.uuid = Uuid::new_v4();
+        unlinked.habitica_uuid = None;
+        let store = test_store(vec![linked, unlinked]);
+
+        let result = run_sync(&config, &store, &client, false);
+
+        assert!(matches!(result, Err(Error::SyncConflict(message))
+            if message.contains("1 of 1")
+                && message.contains("Nothing was changed")
+                && message.contains("removal phase")
+                && message.contains("HABITICA_USER_ID")
+                && message.contains("--force")));
+        assert!(store.imported.borrow().is_empty());
+        assert!(!config.task_note_dir.exists());
+        create.assert();
+        for mock in mocks {
+            mock.assert();
+        }
+    }
+
+    #[test]
+    fn five_of_six_missing_linked_tasks_refuse_sync() {
+        let mut server = mockito::Server::new();
+        let directory = tempfile::tempdir().unwrap();
+        let config = test_config(&directory);
+        let client = HabiticaClient::with_base_url(&config, server.url(), Duration::ZERO).unwrap();
+        let mut tasks: Vec<_> = (0..6)
+            .map(|_| linked_task(Uuid::new_v4(), TaskStatus::Pending))
+            .collect();
+        let mocks = mock_sync_reads(&mut server, todos(&tasks[..1]));
+        // Closed linked tasks must not dilute the fraction of open tasks being removed.
+        for status in [TaskStatus::Completed, TaskStatus::Deleted] {
+            tasks.extend((0..6).map(|_| linked_task(Uuid::new_v4(), status)));
+        }
+        let store = test_store(tasks);
+
+        let result = run_sync(&config, &store, &client, false);
+
+        assert!(matches!(result, Err(Error::SyncConflict(message))
+            if message.contains("5 of 6")));
+        assert!(store.imported.borrow().is_empty());
+        for mock in mocks {
+            mock.assert();
+        }
+    }
+
+    #[test]
+    fn one_of_six_missing_linked_tasks_is_deleted_and_unlinked() {
+        let mut server = mockito::Server::new();
+        let directory = tempfile::tempdir().unwrap();
+        let config = test_config(&directory);
+        let client = HabiticaClient::with_base_url(&config, server.url(), Duration::ZERO).unwrap();
+        let tasks: Vec<_> = (0..6)
+            .map(|_| linked_task(Uuid::new_v4(), TaskStatus::Pending))
+            .collect();
+        let mocks = mock_sync_reads(&mut server, todos(&tasks[..5]));
+        let missing_uuid = tasks[5].uuid;
+        let store = test_store(tasks);
+
+        run_sync(&config, &store, &client, false).unwrap();
+
+        let imported = store.imported.borrow();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].uuid, missing_uuid);
+        assert_eq!(imported[0].status, TaskStatus::Deleted);
+        assert_eq!(imported[0].habitica_uuid, None);
+        for mock in mocks {
+            mock.assert();
+        }
+    }
+
+    #[test]
+    fn bulk_removal_respects_count_percentage_and_force_boundaries() {
+        for (total, missing, force, refused) in [
+            (6, 4, false, false),
+            (10, 5, false, false),
+            (9, 5, false, true),
+            (6, 5, true, false),
+        ] {
+            let mut server = mockito::Server::new();
+            let directory = tempfile::tempdir().unwrap();
+            let config = test_config(&directory);
+            let client =
+                HabiticaClient::with_base_url(&config, server.url(), Duration::ZERO).unwrap();
+            let tasks: Vec<_> = (0..total)
+                .map(|_| linked_task(Uuid::new_v4(), TaskStatus::Waiting))
+                .collect();
+            let mocks = mock_sync_reads(&mut server, todos(&tasks[..total - missing]));
+            let store = test_store(tasks);
+
+            let result = run_sync(&config, &store, &client, force);
+
+            if refused {
+                assert!(matches!(result, Err(Error::SyncConflict(_))));
+                assert!(store.imported.borrow().is_empty());
+            } else {
+                result.unwrap();
+                let imported = store.imported.borrow();
+                assert_eq!(imported.len(), missing);
+                assert!(
+                    imported
+                        .iter()
+                        .all(|task| task.status == TaskStatus::Deleted
+                            && task.habitica_uuid.is_none())
+                );
+            }
+            for mock in mocks {
+                mock.assert();
+            }
+        }
+    }
+
     #[test]
     fn imports_habitica_only_todo() {
         let mut server = mockito::Server::new();
@@ -363,7 +520,7 @@ mod tests {
         let mocks = mock_sync_reads(&mut server, todo(id));
         let store = test_store(Vec::new());
 
-        run_sync(&config, &store, &client).unwrap();
+        run_sync(&config, &store, &client, false).unwrap();
 
         let imported = store.imported.borrow();
         assert_eq!(imported.len(), 1);
@@ -376,7 +533,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_linked_pending_task_is_deleted_and_unlinked() {
+    fn force_allows_missing_linked_pending_task_to_be_deleted_and_unlinked() {
         let mut server = mockito::Server::new();
         let directory = tempfile::tempdir().unwrap();
         let config = test_config(&directory);
@@ -385,11 +542,10 @@ mod tests {
         let task = linked_task(Uuid::new_v4(), TaskStatus::Pending);
         let store = test_store(vec![task.clone()]);
 
-        run_sync(&config, &store, &client).unwrap();
+        run_sync(&config, &store, &client, true).unwrap();
 
         let imported = store.imported.borrow();
         assert_eq!(imported.len(), 1);
-        // characterization: plan 003 changes this
         assert_eq!(imported[0].status, TaskStatus::Deleted);
         assert_eq!(imported[0].habitica_uuid, None);
         assert_eq!(imported[0].uuid, task.uuid);
@@ -408,7 +564,7 @@ mod tests {
         let task = linked_task(Uuid::new_v4(), TaskStatus::Completed);
         let store = test_store(vec![task.clone()]);
 
-        run_sync(&config, &store, &client).unwrap();
+        run_sync(&config, &store, &client, false).unwrap();
 
         let imported = store.imported.borrow();
         assert_eq!(imported.len(), 1);
@@ -434,7 +590,7 @@ mod tests {
             .create();
         let store = test_store(vec![linked_task(id, TaskStatus::Pending)]);
 
-        run_sync(&config, &store, &client).unwrap();
+        run_sync(&config, &store, &client, false).unwrap();
 
         assert!(store.imported.borrow().is_empty());
         update.assert();
@@ -457,7 +613,7 @@ mod tests {
             .create();
         let store = test_store(vec![linked_task(Uuid::new_v4(), TaskStatus::Pending)]);
 
-        let result = run_sync(&config, &store, &client);
+        let result = run_sync(&config, &store, &client, false);
 
         assert!(matches!(result, Err(Error::HabiticaApiError(_))));
         assert!(store.imported.borrow().is_empty());

@@ -116,7 +116,9 @@ impl HabiticaClient {
             ));
         }
 
-        Ok(api_response.data.unwrap_or_default())
+        api_response
+            .data
+            .ok_or_else(|| Error::HabiticaApiError("No data in response".to_string()))
     }
 
     /// Get all relevant tasks (todos, dailies, and completed todos)
@@ -382,6 +384,45 @@ mod tests {
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].id, Some(id));
         assert_eq!(tasks[0].text, "Test task");
+        mock.assert();
+    }
+
+    #[test]
+    fn get_tasks_rejects_missing_or_null_data() {
+        for body in [r#"{"success":true}"#, r#"{"success":true,"data":null}"#] {
+            let mut server = mockito::Server::new();
+            let directory = tempfile::tempdir().unwrap();
+            let client = test_client(&server, &directory);
+            let mock = server
+                .mock("GET", "/v3/tasks/user")
+                .with_status(200)
+                .with_header("content-type", "application/json")
+                .with_body(body)
+                .expect(1)
+                .create();
+
+            assert!(matches!(
+                client.get_tasks(None),
+                Err(Error::HabiticaApiError(message)) if message == "No data in response"
+            ));
+            mock.assert();
+        }
+    }
+
+    #[test]
+    fn get_tasks_accepts_empty_data() {
+        let mut server = mockito::Server::new();
+        let directory = tempfile::tempdir().unwrap();
+        let client = test_client(&server, &directory);
+        let mock = server
+            .mock("GET", "/v3/tasks/user")
+            .with_status(200)
+            .with_header("content-type", "application/json")
+            .with_body(r#"{"success":true,"data":[]}"#)
+            .expect(1)
+            .create();
+
+        assert_eq!(client.get_tasks(None).unwrap(), Vec::new());
         mock.assert();
     }
 
