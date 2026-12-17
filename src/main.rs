@@ -73,6 +73,17 @@ fn passthrough(skip_first: bool) {
     }
 }
 
+fn read_hook_line(
+    lines: &mut impl Iterator<Item = io::Result<String>>,
+    missing: &str,
+) -> Result<String, Error> {
+    let line = lines.next().ok_or_else(|| Error::custom(missing))??;
+    if line.trim().is_empty() {
+        return Err(Error::custom(missing));
+    }
+    Ok(line)
+}
+
 fn run() -> Result<(), Error> {
     let cli = Cli::parse();
 
@@ -111,11 +122,16 @@ fn run() -> Result<(), Error> {
 
     match cli.command {
         Commands::Add { .. } => {
-            commands::handle_add(&config)?;
+            let mut lines = io::stdin().lock().lines();
+            let task_json = read_hook_line(&mut lines, "No input provided")?;
+            println!("{}", commands::handle_add(&config, &task_json)?);
         }
 
         Commands::Modify { .. } => {
-            commands::handle_modify(&config)?;
+            let mut lines = io::stdin().lock().lines();
+            let old_json = read_hook_line(&mut lines, "No old task provided")?;
+            let new_json = read_hook_line(&mut lines, "No new task provided")?;
+            println!("{}", commands::handle_modify(&config, &old_json, &new_json)?);
         }
 
         Commands::Sync { force } => {

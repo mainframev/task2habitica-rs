@@ -1,5 +1,3 @@
-use std::io::{self, BufRead};
-
 use crate::{
     config::Config,
     error::Result,
@@ -23,20 +21,9 @@ fn habitica_view_changed(old: &Task, new: &Task, note: Option<&str>) -> Result<b
 }
 
 /// Handle the 'modify' hook command
-pub fn handle_modify(config: &Config) -> Result<()> {
-    // Read old and new task JSON from stdin
-    let stdin = io::stdin();
-    let mut lines = stdin.lock().lines();
-
-    let old_task_json = lines
-        .next()
-        .ok_or_else(|| crate::error::Error::custom("No old task provided"))??;
-    let new_task_json = lines
-        .next()
-        .ok_or_else(|| crate::error::Error::custom("No new task provided"))??;
-
-    let old_task: Task = serde_json::from_str(&old_task_json)?;
-    let new_task: Task = serde_json::from_str(&new_task_json)?;
+pub fn handle_modify(config: &Config, old_json: &str, new_json: &str) -> Result<String> {
+    let old_task: Task = serde_json::from_str(old_json)?;
+    let new_task: Task = serde_json::from_str(new_json)?;
 
     // Check if note was recently modified
     let notes_manager = NotesManager::new(config);
@@ -54,9 +41,7 @@ pub fn handle_modify(config: &Config) -> Result<()> {
         && !note_recently_changed
         && old_note_annos == new_note_annos
     {
-        let output_json = serde_json::to_string(&new_task)?;
-        println!("{}", output_json);
-        return Ok(());
+        return Ok(serde_json::to_string(&new_task)?);
     }
 
     // Tasks have changed, so we need to sync
@@ -75,11 +60,7 @@ pub fn handle_modify(config: &Config) -> Result<()> {
         cache.save(&config.stats_cache_path())?;
     }
 
-    // Output the updated task JSON to stdout
-    let output_json = serde_json::to_string(&updated_task)?;
-    println!("{}", output_json);
-
-    Ok(())
+    Ok(serde_json::to_string(&updated_task)?)
 }
 
 #[cfg(test)]
