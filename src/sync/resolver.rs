@@ -1,6 +1,6 @@
 use crate::{
     config::Config,
-    error::Result,
+    error::{Error, Result},
     habitica::{HabiticaClient, HabiticaTask, ScoreDirection, StatsCache},
     sync::converter,
     taskwarrior::{NotesManager, Task},
@@ -66,6 +66,7 @@ impl<'a> ConflictResolver<'a> {
         };
 
         let mut updated_tw_task = tw_task.clone();
+        let created = h_task.id.is_none();
 
         // Create or update on Habitica
         let (returned_h_task, new_stats, drop_msg) = if let Some(h_id) = h_task.id {
@@ -85,8 +86,16 @@ impl<'a> ConflictResolver<'a> {
         // If task is already completed, score it
         if tw_task.status.is_completed() && returned_h_task.id.is_some() {
             if let Some(h_id) = returned_h_task.id {
-                let (score_stats, score_drop) =
-                    self.h_client.score_task(h_id, ScoreDirection::Up)?;
+                let (score_stats, score_drop) = self
+                    .h_client
+                    .score_task(h_id, ScoreDirection::Up)
+                    .map_err(|error| {
+                        if created {
+                            self.rollback_created_task(h_id, &error)
+                        } else {
+                            error
+                        }
+                    })?;
                 if let Some(cache) = stats_cache {
                     cache.update(score_stats, score_drop);
                 }
@@ -94,6 +103,16 @@ impl<'a> ConflictResolver<'a> {
         }
 
         Ok(updated_tw_task)
+    }
+
+    pub(crate) fn rollback_created_task(&self, id: uuid::Uuid, error: &Error) -> Error {
+        match self.h_client.delete_task(id) {
+            Ok(()) => Error::custom(format!("{error} (rolled back newly created Habitica task)")),
+            Err(cleanup_error) => Error::custom(format!(
+                "{error} (failed to roll back newly created Habitica task {id}: \
+                 {cleanup_error}; remove it manually on Habitica)"
+            )),
+        }
     }
 
     /// Update Taskwarrior from Habitica task
@@ -299,5 +318,66 @@ mod tests {
         assert_eq!(updated.status, TaskStatus::Completed);
         create.assert();
         score.assert();
+    }
+
+    #[test]
+    fn failed_score_rolls_back_only_newly_created_tasks() {
+        for (created, delete_status) in [(true, 200), (true, 500), (false, 200)] {
+            let mut server = mockito::Server::new();
+            let directory = tempfile::tempdir().unwrap();
+            let config = test_config(&directory);
+            let client =
+                HabiticaClient::with_base_url(&config, server.url(), Duration::ZERO).unwrap();
+            let resolver = ConflictResolver::new(&config, &client);
+            let id = Uuid::new_v4();
+            let mut task = test_task(TaskStatus::Completed);
+            let write = if created {
+                mock_create(&mut server, id)
+            } else {
+                task.habitica_uuid = Some(id);
+                server
+                    .mock("PUT", format!("/v3/tasks/{id}").as_str())
+                    .with_status(200)
+                    .with_header("content-type", "application/json")
+                    .with_body(
+                        serde_json::json!({"success": true, "data": {
+                            "id": id, "text": "Test task", "type": "todo", "priority": 1
+                        }})
+                        .to_string(),
+                    )
+                    .expect(1)
+                    .create()
+            };
+            let score = server
+                .mock("POST", format!("/v3/tasks/{id}/score/up").as_str())
+                .with_status(500)
+                .with_body("scoring failed")
+                .expect(1)
+                .create();
+            let delete = server
+                .mock("DELETE", format!("/v3/tasks/{id}").as_str())
+                .with_status(delete_status)
+                .with_header("content-type", "application/json")
+                .with_body(r#"{"success":true}"#)
+                .expect(usize::from(created))
+                .create();
+
+            let error = resolver.push_to_habitica(&task, &mut None).unwrap_err();
+            let message = error.to_string();
+
+            assert!(message.contains("scoring failed"), "{message}");
+            if created && delete_status == 200 {
+                assert!(message.contains("rolled back newly created Habitica task"));
+            } else if created {
+                assert!(message.contains("failed to roll back"));
+                assert!(message.contains(&id.to_string()));
+                assert!(message.contains("remove it manually"));
+            } else {
+                assert!(matches!(error, Error::HabiticaApiError(_)));
+            }
+            write.assert();
+            score.assert();
+            delete.assert();
+        }
     }
 }
