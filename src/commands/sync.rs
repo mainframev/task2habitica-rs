@@ -71,6 +71,8 @@ pub fn run_sync(
         )));
     }
 
+    let mut failures = Vec::new();
+
     // Handle tasks that only exist in Taskwarrior
     for tw_task in tw_only {
         println!("Task: {}", tw_task.description);
@@ -79,8 +81,18 @@ pub fn run_sync(
         println!();
 
         let mut stats_cache = Some(StatsCache::new(current_stats.clone()));
-        let updated_task = resolver.push_to_habitica(&tw_task, &mut stats_cache)?;
-        tw_client.import(&updated_task)?;
+        let result = (|| -> Result<()> {
+            let updated_task = resolver.push_to_habitica(&tw_task, &mut stats_cache)?;
+            tw_client.import(&updated_task).map_err(|error| {
+                if tw_task.habitica_uuid.is_none() {
+                    if let Some(id) = updated_task.habitica_uuid {
+                        return resolver.rollback_created_task(id, &error);
+                    }
+                }
+                error
+            })?;
+            Ok(())
+        })();
 
         if let Some(cache) = stats_cache {
             if let Some(new_stats) = cache.current.clone() {
@@ -89,6 +101,10 @@ pub fn run_sync(
             for msg in cache.get_diff_messages() {
                 println!("    {}", msg);
             }
+        }
+        if let Err(error) = result {
+            println!("    Error: {error}");
+            failures.push(format!("{}: {error}", tw_task.description));
         }
     }
 
@@ -102,95 +118,118 @@ pub fn run_sync(
     for h_uuid in all_h_uuids {
         let h_task_opt = h_tasks_map.get(&h_uuid);
         let tw_task_opt = tw_synced_map.get(&h_uuid);
+        let mut stats_cache = None;
 
-        match (h_task_opt, tw_task_opt) {
-            (Some(h_task), None) => {
-                // Task only exists on Habitica
-                println!("Task: {}", h_task.text);
-                println!("    Status: Created on Habitica.");
-                println!("    Action: Importing into Taskwarrior.");
-                println!();
+        let result = (|| -> Result<()> {
+            match (h_task_opt, tw_task_opt) {
+                (Some(h_task), None) => {
+                    // Task only exists on Habitica
+                    println!("Task: {}", h_task.text);
+                    println!("    Status: Created on Habitica.");
+                    println!("    Action: Importing into Taskwarrior.");
+                    println!();
 
-                let tw_task = resolver.pull_from_habitica(h_task, None)?;
-                tw_client.import(&tw_task)?;
-            }
-
-            (None, Some(tw_task)) => {
-                // Task was deleted on Habitica
-                println!("Task: {}", tw_task.description);
-                println!("    Status: Deleted on Habitica.");
-
-                if tw_task.status == TaskStatus::Completed {
-                    println!("    Action: Already completed in Taskwarrior. Leaving status as Completed. Unsetting Habitica ID.");
-                    let mut updated = (*tw_task).clone();
-                    updated.habitica_uuid = None;
-                    tw_client.import(&updated)?;
-                } else {
-                    println!("    Action: Setting status to Deleted in Taskwarrior. Unsetting Habitica ID.");
-                    let mut updated = (*tw_task).clone();
-                    updated.status = TaskStatus::Deleted;
-                    updated.habitica_uuid = None;
-                    tw_client.import(&updated)?;
+                    let tw_task = resolver.pull_from_habitica(h_task, None)?;
+                    tw_client.import(&tw_task)?;
                 }
-                println!();
-            }
 
-            (Some(h_task), Some(tw_task)) => {
-                // Task exists on both sides
-                match resolver.resolve(tw_task, h_task) {
-                    ResolutionAction::NoChange => {
-                        if config.verbose {
+                (None, Some(tw_task)) => {
+                    // Task was deleted on Habitica
+                    println!("Task: {}", tw_task.description);
+                    println!("    Status: Deleted on Habitica.");
+
+                    if tw_task.status == TaskStatus::Completed {
+                        println!("    Action: Already completed in Taskwarrior. Leaving status as Completed. Unsetting Habitica ID.");
+                        let mut updated = (*tw_task).clone();
+                        updated.habitica_uuid = None;
+                        tw_client.import(&updated)?;
+                    } else {
+                        println!("    Action: Setting status to Deleted in Taskwarrior. Unsetting Habitica ID.");
+                        let mut updated = (*tw_task).clone();
+                        updated.status = TaskStatus::Deleted;
+                        updated.habitica_uuid = None;
+                        tw_client.import(&updated)?;
+                    }
+                    println!();
+                }
+
+                (Some(h_task), Some(tw_task)) => {
+                    // Task exists on both sides
+                    match resolver.resolve(tw_task, h_task) {
+                        ResolutionAction::NoChange => {
+                            if config.verbose {
+                                println!("Habitica Task:    {}", h_task.text);
+                                println!("Taskwarrior Task: {}", tw_task.description);
+                                println!("    Status: Exists on both Habitica and Taskwarrior.");
+                                println!("    Action: Tasks are equal. Doing nothing.");
+                                println!();
+                            }
+                        }
+
+                        ResolutionAction::UseHabitica => {
                             println!("Habitica Task:    {}", h_task.text);
                             println!("Taskwarrior Task: {}", tw_task.description);
                             println!("    Status: Exists on both Habitica and Taskwarrior.");
-                            println!("    Action: Tasks are equal. Doing nothing.");
+                            println!("    Action: Habitica task is most recently modified. Updating in Taskwarrior.");
                             println!();
+
+                            let updated_tw = resolver.pull_from_habitica(h_task, Some(tw_task))?;
+                            tw_client.import(&updated_tw)?;
                         }
-                    }
 
-                    ResolutionAction::UseHabitica => {
-                        println!("Habitica Task:    {}", h_task.text);
-                        println!("Taskwarrior Task: {}", tw_task.description);
-                        println!("    Status: Exists on both Habitica and Taskwarrior.");
-                        println!("    Action: Habitica task is most recently modified. Updating in Taskwarrior.");
-                        println!();
+                        ResolutionAction::UseTaskwarrior => {
+                            println!("Habitica Task:    {}", h_task.text);
+                            println!("Taskwarrior Task: {}", tw_task.description);
+                            println!("    Status: Exists on both Habitica and Taskwarrior.");
+                            println!("    Action: Taskwarrior task is most recently modified. Updating on Habitica.");
 
-                        let updated_tw = resolver.pull_from_habitica(h_task, Some(tw_task))?;
-                        tw_client.import(&updated_tw)?;
-                    }
-
-                    ResolutionAction::UseTaskwarrior => {
-                        println!("Habitica Task:    {}", h_task.text);
-                        println!("Taskwarrior Task: {}", tw_task.description);
-                        println!("    Status: Exists on both Habitica and Taskwarrior.");
-                        println!("    Action: Taskwarrior task is most recently modified. Updating on Habitica.");
-
-                        let mut stats_cache = Some(StatsCache::new(current_stats.clone()));
-                        // The old view must not touch the local note file.
-                        let old_tw = converter::habitica_to_taskwarrior(h_task, Some(tw_task))?;
-                        let updated_tw =
-                            resolver.modify_on_habitica(&old_tw, tw_task, &mut stats_cache)?;
-                        tw_client.import(&updated_tw)?;
-
-                        if let Some(cache) = stats_cache {
-                            if let Some(new_stats) = cache.current.clone() {
-                                current_stats = new_stats;
-                            }
-                            for msg in cache.get_diff_messages() {
-                                println!("    {}", msg);
-                            }
+                            stats_cache = Some(StatsCache::new(current_stats.clone()));
+                            // The old view must not touch the local note file.
+                            let old_tw = converter::habitica_to_taskwarrior(h_task, Some(tw_task))?;
+                            let updated_tw =
+                                resolver.modify_on_habitica(&old_tw, tw_task, &mut stats_cache)?;
+                            tw_client.import(&updated_tw)?;
                         }
-                        println!();
                     }
                 }
-            }
 
-            (None, None) => {
-                // This shouldn't happen since we only iterate over keys that
-                // exist in at least one map, but we need to
-                // handle it for completeness
+                (None, None) => {
+                    // This shouldn't happen since we only iterate over keys that
+                    // exist in at least one map, but we need to
+                    // handle it for completeness
+                }
             }
+            Ok(())
+        })();
+
+        if let Some(cache) = stats_cache {
+            if let Some(new_stats) = cache.current.clone() {
+                current_stats = new_stats;
+            }
+            for msg in cache.get_diff_messages() {
+                println!("    {}", msg);
+            }
+            println!();
         }
+        if let Err(error) = result {
+            println!("    Error: {error}");
+            let description = tw_task_opt.map_or_else(
+                || h_task_opt.map_or("", |task| task.text.as_str()),
+                |task| task.description.as_str(),
+            );
+            failures.push(format!("{description}: {error}"));
+        }
+    }
+
+    if !failures.is_empty() {
+        println!("\nFailed to sync:");
+        for failure in &failures {
+            println!("    {failure}");
+        }
+        return Err(Error::custom(format!(
+            "{} task(s) failed to sync",
+            failures.len()
+        )));
     }
 
     println!("Sync complete!");
@@ -209,6 +248,7 @@ mod tests {
     struct FakeStore {
         tasks: Vec<Task>,
         imported: RefCell<Vec<Task>>,
+        fail_import: Option<Uuid>,
     }
 
     impl TaskStore for FakeStore {
@@ -231,6 +271,12 @@ mod tests {
         }
 
         fn import(&self, task: &Task) -> Result<String> {
+            if self
+                .fail_import
+                .is_some_and(|id| id == task.uuid || Some(id) == task.habitica_uuid)
+            {
+                return Err(Error::custom("test import failure"));
+            }
             self.imported.borrow_mut().push(task.clone());
             Ok(String::new())
         }
@@ -252,6 +298,7 @@ mod tests {
         FakeStore {
             tasks,
             imported: RefCell::new(Vec::new()),
+            fail_import: None,
         }
     }
 
@@ -529,6 +576,201 @@ mod tests {
         assert_eq!(imported[0].description, "Test task");
         for mock in mocks {
             mock.assert();
+        }
+    }
+
+    #[test]
+    fn failed_push_import_rolls_back_and_continues_both_phases() {
+        for delete_status in [200, 500] {
+            let mut server = mockito::Server::new();
+            let directory = tempfile::tempdir().unwrap();
+            let config = test_config(&directory);
+            let client =
+                HabiticaClient::with_base_url(&config, server.url(), Duration::ZERO).unwrap();
+            let remote_id = Uuid::new_v4();
+            let mocks = mock_sync_reads(&mut server, todo(remote_id));
+            let tasks: Vec<_> = (0..2)
+                .map(|_| {
+                    let mut task = linked_task(Uuid::new_v4(), TaskStatus::Pending);
+                    task.habitica_uuid = None;
+                    task.description = task.uuid.to_string();
+                    task
+                })
+                .collect();
+            let failed_uuid = tasks[0].uuid;
+            let successful_uuid = tasks[1].uuid;
+            let created_ids = [Uuid::new_v4(), Uuid::new_v4()];
+            let creates: Vec<_> = tasks
+                .iter()
+                .zip(created_ids)
+                .map(|(task, id)| {
+                    server
+                        .mock("POST", "/v3/tasks/user")
+                        .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+                            "text": task.description
+                        })))
+                        .with_status(200)
+                        .with_header("content-type", "application/json")
+                        .with_body(
+                            serde_json::json!({"success": true, "data": todo(id)[0]}).to_string(),
+                        )
+                        .expect(1)
+                        .create()
+                })
+                .collect();
+            let delete = server
+                .mock("DELETE", format!("/v3/tasks/{}", created_ids[0]).as_str())
+                .with_status(delete_status)
+                .with_header("content-type", "application/json")
+                .with_body(r#"{"success":true}"#)
+                .expect(1)
+                .create();
+            let keep = server
+                .mock("DELETE", format!("/v3/tasks/{}", created_ids[1]).as_str())
+                .expect(0)
+                .create();
+            let mut store = test_store(tasks);
+            store.fail_import = Some(failed_uuid);
+
+            let error = run_sync(&config, &store, &client, false).unwrap_err();
+
+            assert_eq!(error.to_string(), "1 task(s) failed to sync");
+            let imported = store.imported.borrow();
+            assert_eq!(imported.len(), 2);
+            assert_eq!(imported[0].uuid, successful_uuid);
+            assert_eq!(imported[0].habitica_uuid, Some(created_ids[1]));
+            assert_eq!(imported[1].habitica_uuid, Some(remote_id));
+            delete.assert();
+            keep.assert();
+            for mock in mocks.into_iter().chain(creates) {
+                mock.assert();
+            }
+        }
+    }
+
+    #[test]
+    fn failed_habitica_only_import_does_not_stop_later_imports() {
+        let mut server = mockito::Server::new();
+        let directory = tempfile::tempdir().unwrap();
+        let config = test_config(&directory);
+        let client = HabiticaClient::with_base_url(&config, server.url(), Duration::ZERO).unwrap();
+        let failed_id = Uuid::from_u128(1);
+        let successful_id = Uuid::from_u128(2);
+        let mocks = mock_sync_reads(
+            &mut server,
+            serde_json::json!([todo(failed_id)[0], todo(successful_id)[0]]),
+        );
+        let delete = server
+            .mock("DELETE", mockito::Matcher::Any)
+            .expect(0)
+            .create();
+        let mut store = test_store(Vec::new());
+        store.fail_import = Some(failed_id);
+
+        let error = run_sync(&config, &store, &client, false).unwrap_err();
+
+        assert_eq!(error.to_string(), "1 task(s) failed to sync");
+        let imported = store.imported.borrow();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].habitica_uuid, Some(successful_id));
+        delete.assert();
+        for mock in mocks {
+            mock.assert();
+        }
+    }
+
+    #[test]
+    fn failed_creates_are_counted_and_do_not_stop_the_pull_phase() {
+        let mut server = mockito::Server::new();
+        let directory = tempfile::tempdir().unwrap();
+        let config = test_config(&directory);
+        let client = HabiticaClient::with_base_url(&config, server.url(), Duration::ZERO).unwrap();
+        let remote_id = Uuid::new_v4();
+        let mocks = mock_sync_reads(&mut server, todo(remote_id));
+        let tasks = (0..2)
+            .map(|_| {
+                let mut task = linked_task(Uuid::new_v4(), TaskStatus::Pending);
+                task.habitica_uuid = None;
+                task
+            })
+            .collect();
+        let store = test_store(tasks);
+        let create = server
+            .mock("POST", "/v3/tasks/user")
+            .with_status(500)
+            .expect(2)
+            .create();
+        let delete = server
+            .mock("DELETE", mockito::Matcher::Any)
+            .expect(0)
+            .create();
+
+        let error = run_sync(&config, &store, &client, false).unwrap_err();
+
+        assert_eq!(error.to_string(), "2 task(s) failed to sync");
+        let imported = store.imported.borrow();
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].habitica_uuid, Some(remote_id));
+        create.assert();
+        delete.assert();
+        for mock in mocks {
+            mock.assert();
+        }
+    }
+
+    #[test]
+    fn linked_task_failures_do_not_stop_later_imports() {
+        for action in ["remove", "pull", "update", "import_after_update"] {
+            let mut server = mockito::Server::new();
+            let directory = tempfile::tempdir().unwrap();
+            let config = test_config(&directory);
+            let client =
+                HabiticaClient::with_base_url(&config, server.url(), Duration::ZERO).unwrap();
+            let failed_id = Uuid::from_u128(1);
+            let successful_id = Uuid::from_u128(2);
+            let mut failed_task = linked_task(failed_id, TaskStatus::Pending);
+            failed_task.description = "Local task".to_string();
+            failed_task.modified = Some(if action == "pull" {
+                chrono::DateTime::from_timestamp(0, 0).unwrap()
+            } else {
+                chrono::Utc::now()
+            });
+            let remote_tasks = if action == "remove" {
+                todo(successful_id)
+            } else {
+                serde_json::json!([todo(failed_id)[0], todo(successful_id)[0]])
+            };
+            let mocks = mock_sync_reads(&mut server, remote_tasks);
+            let should_update = matches!(action, "update" | "import_after_update");
+            let update = server
+                .mock("PUT", format!("/v3/tasks/{failed_id}").as_str())
+                .with_status(if action == "update" { 500 } else { 200 })
+                .with_header("content-type", "application/json")
+                .with_body(
+                    serde_json::json!({"success": true, "data": todo(failed_id)[0]}).to_string(),
+                )
+                .expect(usize::from(should_update))
+                .create();
+            let delete = server
+                .mock("DELETE", mockito::Matcher::Any)
+                .expect(0)
+                .create();
+            let mut store = test_store(vec![failed_task.clone()]);
+            if action != "update" {
+                store.fail_import = Some(failed_task.uuid);
+            }
+
+            let error = run_sync(&config, &store, &client, false).unwrap_err();
+
+            assert_eq!(error.to_string(), "1 task(s) failed to sync");
+            let imported = store.imported.borrow();
+            assert_eq!(imported.len(), 1);
+            assert_eq!(imported[0].habitica_uuid, Some(successful_id));
+            update.assert();
+            delete.assert();
+            for mock in mocks {
+                mock.assert();
+            }
         }
     }
 
