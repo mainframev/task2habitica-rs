@@ -20,7 +20,7 @@ pub enum Error {
     #[error("Failed to parse Taskwarrior output: {0}")]
     TaskwarriorParseFailed(String),
 
-    #[error("Missing or malformed Habitica credentials. Set HABITICA_USER_ID and HABITICA_API_KEY environment variables, or habitica.user_id and habitica.api_key in .taskrc")]
+    #[error("Missing or malformed Habitica credentials. Run task2habitica setup to save a private credentials file, set HABITICA_USER_ID and HABITICA_API_KEY environment variables, or set habitica.user_id and habitica.api_key in .taskrc")]
     InvalidHabiticaCredentials,
 
     #[error("Habitica API error: {0}")]

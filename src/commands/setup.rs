@@ -10,7 +10,13 @@ use std::{
 
 use dialoguer::{Confirm, Input, Password};
 
-use crate::error::{Error, Result};
+use crate::{
+    config::{
+        credentials::{credentials_path, write_credentials_file},
+        Config,
+    },
+    error::{Error, Result},
+};
 
 // Embed hook scripts directly into the binary
 const HOOK_ON_ADD: &str = include_str!("../../hooks/on-add.task2habitica");
@@ -72,8 +78,13 @@ pub fn handle_setup() -> Result<()> {
     // Step 4: Prompt for and validate credentials
     let (user_id, api_key) = prompt_and_validate_credentials()?;
 
-    // Step 5: Write credentials to shell profile
-    write_credentials_to_shell(&user_id, &api_key)?;
+    // Step 5: Store credentials without changing shell configuration.
+    let path = credentials_path()?;
+    write_credentials_file(&path, &user_id, &api_key)?;
+    println!("Credentials saved to {}", path.display());
+    println!("No shell configuration is needed.");
+    let (_, profile_path) = detect_shell();
+    warn_about_profile_credentials(&profile_path);
 
     println!();
     println!("Setup complete! Your tasks will now sync with Habitica.");
@@ -286,27 +297,8 @@ fn configure_udas() -> Result<()> {
 }
 
 /// Check if credentials are already configured
-fn check_existing_credentials() -> (Option<String>, Option<String>) {
-    // Check environment variables
-    let user_id = env::var("HABITICA_USER_ID").ok().filter(|s| !s.is_empty());
-    let api_key = env::var("HABITICA_API_KEY").ok().filter(|s| !s.is_empty());
-
-    if user_id.is_some() && api_key.is_some() {
-        return (user_id, api_key);
-    }
-
-    // Check .taskrc
-    if let Ok(output) = Command::new("task")
-        .args(["rc.hooks=off", "_get", "rc.habitica.user_id"])
-        .output()
-    {
-        let taskrc_user_id = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !taskrc_user_id.is_empty() && user_id.is_none() {
-            return (Some(taskrc_user_id), api_key);
-        }
-    }
-
-    (user_id, api_key)
+fn check_existing_credentials() -> Result<(String, String)> {
+    Config::habitica_credentials()
 }
 
 /// Prompt for credentials and validate them
@@ -320,10 +312,10 @@ fn prompt_and_validate_credentials() -> Result<(String, String)> {
     println!();
 
     // Check for existing credentials
-    let (existing_user_id, existing_api_key) = check_existing_credentials();
+    let (existing_user_id, existing_api_key) = check_existing_credentials()?;
 
-    if let (Some(ref user_id), Some(ref api_key)) = (&existing_user_id, &existing_api_key) {
-        println!("Credentials already configured in environment.");
+    if !existing_user_id.is_empty() && !existing_api_key.is_empty() {
+        println!("Credentials already configured.");
         let reconfigure = Confirm::new()
             .with_prompt("Reconfigure credentials?")
             .default(false)
@@ -333,10 +325,10 @@ fn prompt_and_validate_credentials() -> Result<(String, String)> {
         if !reconfigure {
             // Validate existing credentials
             print!("Validating existing credentials... ");
-            match validate_credentials(user_id, api_key) {
+            match validate_credentials(&existing_user_id, &existing_api_key) {
                 Ok(()) => {
                     println!("valid");
-                    return Ok((user_id.clone(), api_key.clone()));
+                    return Ok((existing_user_id, existing_api_key));
                 }
                 Err(e) => {
                     println!("failed");
@@ -420,116 +412,56 @@ fn detect_shell() -> (&'static str, PathBuf) {
     ("bash", home.join(".bashrc"))
 }
 
-/// Write credentials to shell profile
-fn write_credentials_to_shell(user_id: &str, api_key: &str) -> Result<()> {
-    println!();
-    println!("----------------------------------------");
-    println!();
-
-    let (shell_name, profile_path) = detect_shell();
-    println!("Detected shell: {}", shell_name);
-
-    let export_lines = if shell_name == "fish" {
-        format!(
-            r#"
-# task2habitica Habitica credentials
-set -gx HABITICA_USER_ID "{}"
-set -gx HABITICA_API_KEY "{}"
-"#,
-            user_id, api_key
-        )
-    } else {
-        format!(
-            r#"
-# task2habitica Habitica credentials
-export HABITICA_USER_ID="{}"
-export HABITICA_API_KEY="{}"
-"#,
-            user_id, api_key
-        )
-    };
-
-    // Check if credentials are already in the profile
-    if profile_path.exists() {
-        let content = fs::read_to_string(&profile_path).unwrap_or_default();
-        if content.contains("HABITICA_USER_ID") && content.contains("HABITICA_API_KEY") {
-            println!("Credentials already present in {}", profile_path.display());
-
-            let update = Confirm::new()
-                .with_prompt("Update credentials?")
-                .default(false)
-                .interact()
-                .map_err(|e| Error::config(format!("Failed to read input: {}", e)))?;
-
-            if !update {
-                println!();
-                println!("To apply changes, run:");
-                println!("  source {}", profile_path.display());
-                return Ok(());
-            }
-
-            // Remove old credentials and add new ones
-            let mut new_content = String::new();
-            let mut skip_until_empty = false;
-
-            for line in content.lines() {
-                if line.contains("# task2habitica Habitica credentials") {
-                    skip_until_empty = true;
-                    continue;
-                }
-                if skip_until_empty {
-                    if line.trim().is_empty() {
-                        skip_until_empty = false;
-                    }
-                    continue;
-                }
-                if line.contains("HABITICA_USER_ID") || line.contains("HABITICA_API_KEY") {
-                    continue;
-                }
-                new_content.push_str(line);
-                new_content.push('\n');
-            }
-
-            // Append new credentials
-            new_content.push_str(&export_lines);
-
-            fs::write(&profile_path, new_content)
-                .map_err(|e| Error::config(format!("Failed to write to profile: {}", e)))?;
-
-            println!("Updated credentials in {}", profile_path.display());
-            println!();
-            println!("To apply changes, run:");
-            println!("  source {}", profile_path.display());
-            return Ok(());
+fn warn_about_profile_credentials(profile_path: &std::path::Path) {
+    match fs::read_to_string(profile_path) {
+        Ok(content) if content.contains("HABITICA_API_KEY") => {
+            println!(
+                "Notice: credentials were found in {}. Environment variables take precedence \
+                 over the credentials file. You may want to remove them: shell profiles are often \
+                 world-readable or published. This profile was not changed.",
+                profile_path.display()
+            );
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            eprintln!(
+                "Warning: could not check shell profile {}: {}",
+                profile_path.display(),
+                error
+            );
         }
     }
+}
 
-    // Ask to add credentials to profile
-    let add_to_profile = Confirm::new()
-        .with_prompt(format!("Add credentials to {}?", profile_path.display()))
-        .default(true)
-        .interact()
-        .map_err(|e| Error::config(format!("Failed to read input: {}", e)))?;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    if add_to_profile {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&profile_path)
-            .map_err(|e| Error::config(format!("Failed to open profile: {}", e)))?;
+    #[test]
+    fn profile_notice_never_rewrites_or_creates_profiles() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let profile = dir.path().join(".zshrc");
+        let content = "# task2habitica Habitica credentials\n\
+                       export HABITICA_USER_ID=\"test-user\"\n\
+                       export HABITICA_API_KEY=$(pass habitica)\n\
+                       alias keep_me='echo preserved'\n";
+        fs::write(&profile, content).expect("profile fixture");
+        warn_about_profile_credentials(&profile);
+        assert_eq!(
+            fs::read_to_string(&profile).expect("unchanged profile"),
+            content
+        );
 
-        write!(file, "{}", export_lines)
-            .map_err(|e| Error::config(format!("Failed to write to profile: {}", e)))?;
-
-        println!("Credentials written to {}", profile_path.display());
-        println!();
-        println!("To apply changes, run:");
-        println!("  source {}", profile_path.display());
-    } else {
-        println!();
-        println!("Add these lines to your shell profile:");
-        println!("{}", export_lines);
+        fs::write(&profile, "alias keep_me='echo preserved'\n").expect("plain profile");
+        warn_about_profile_credentials(&profile);
+        assert_eq!(
+            fs::read_to_string(&profile).expect("unchanged plain profile"),
+            "alias keep_me='echo preserved'\n"
+        );
+        let missing = dir.path().join(".bashrc");
+        warn_about_profile_credentials(&missing);
+        assert!(!missing.exists());
+        warn_about_profile_credentials(dir.path());
     }
-
-    Ok(())
 }
