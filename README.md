@@ -138,6 +138,12 @@ Once installed, the hooks will automatically sync your tasks:
 - **on-modify**: When you modify a task, changes are synced to Habitica
 - **on-exit**: Displays stat changes (HP, MP, Exp, Gold) when Taskwarrior exits
 
+If Habitica cannot be reached or syncing fails, Taskwarrior still saves your change
+and shows a `task2habitica: not synced` warning. New, unlinked pending tasks are
+pushed by the next `task2habitica sync` once the problem is fixed. Completions made
+while offline are not scored on Habitica yet; failed changes are not queued for
+replay.
+
 Example:
 
 ```bash

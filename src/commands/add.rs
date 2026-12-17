@@ -1,5 +1,3 @@
-use std::io::{self, BufRead};
-
 use crate::{
     config::Config,
     error::Result,
@@ -9,14 +7,7 @@ use crate::{
 };
 
 /// Handle the 'add' hook command
-pub fn handle_add(config: &Config) -> Result<()> {
-    // Read task JSON from stdin
-    let stdin = io::stdin();
-    let mut lines = stdin.lock().lines();
-    let task_json = lines
-        .next()
-        .ok_or_else(|| crate::error::Error::custom("No input provided"))??;
-
+pub fn handle_add(config: &Config, task_json: &str) -> Result<String> {
     // Debug: log the raw input if verbose mode
     if config.verbose {
         eprintln!(
@@ -27,7 +18,7 @@ pub fn handle_add(config: &Config) -> Result<()> {
     }
 
     // Parse the task
-    let task: Task = serde_json::from_str(&task_json).map_err(|e| {
+    let task: Task = serde_json::from_str(task_json).map_err(|e| {
         crate::error::Error::custom(format!(
             "Failed to parse task JSON: {}. Input length: {}",
             e,
@@ -57,11 +48,7 @@ pub fn handle_add(config: &Config) -> Result<()> {
         cache.save(&config.stats_cache_path())?;
     }
 
-    // Output the updated task JSON to stdout
-    let output_json = serde_json::to_string(&updated_task)?;
-    println!("{output_json}");
-
-    Ok(())
+    Ok(serde_json::to_string(&updated_task)?)
 }
 
 #[cfg(test)]

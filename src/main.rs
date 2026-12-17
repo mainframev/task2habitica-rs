@@ -73,6 +73,29 @@ fn passthrough(skip_first: bool) {
     }
 }
 
+fn read_hook_line(
+    lines: &mut impl Iterator<Item = io::Result<String>>,
+    missing: &str,
+) -> Result<String, Error> {
+    let line = lines.next().ok_or_else(|| Error::custom(missing))??;
+    if line.trim().is_empty() {
+        return Err(Error::custom(missing));
+    }
+    Ok(line)
+}
+
+fn render_hook_output(input: &str, outcome: Result<String, Error>) -> Vec<String> {
+    match outcome {
+        Ok(output) => vec![output],
+        Err(error) => vec![
+            input.to_string(),
+            format!(
+                "task2habitica: not synced to Habitica ({error}). Run `task2habitica sync` later."
+            ),
+        ],
+    }
+}
+
 fn run() -> Result<(), Error> {
     let cli = Cli::parse();
 
@@ -102,23 +125,30 @@ fn run() -> Result<(), Error> {
         return commands::handle_exit(&data_location.join(STATS_CACHE_FILENAME));
     }
 
-    let config = match &cli.command {
-        Commands::Add { hook_args } | Commands::Modify { hook_args } => {
-            Config::load_with(cli.verbose, &HookArgs::parse(hook_args))?
-        }
-        _ => Config::load(cli.verbose)?,
-    };
-
     match cli.command {
-        Commands::Add { .. } => {
-            commands::handle_add(&config)?;
+        Commands::Add { hook_args } => {
+            let mut lines = io::stdin().lock().lines();
+            let task_json = read_hook_line(&mut lines, "No input provided")?;
+            let outcome = Config::load_with(cli.verbose, &HookArgs::parse(&hook_args))
+                .and_then(|config| commands::handle_add(&config, &task_json));
+            for line in render_hook_output(&task_json, outcome) {
+                println!("{line}");
+            }
         }
 
-        Commands::Modify { .. } => {
-            commands::handle_modify(&config)?;
+        Commands::Modify { hook_args } => {
+            let mut lines = io::stdin().lock().lines();
+            let old_json = read_hook_line(&mut lines, "No old task provided")?;
+            let new_json = read_hook_line(&mut lines, "No new task provided")?;
+            let outcome = Config::load_with(cli.verbose, &HookArgs::parse(&hook_args))
+                .and_then(|config| commands::handle_modify(&config, &old_json, &new_json));
+            for line in render_hook_output(&new_json, outcome) {
+                println!("{line}");
+            }
         }
 
         Commands::Sync { force } => {
+            let config = Config::load(cli.verbose)?;
             set_sync_env();
             commands::handle_sync(&config, force)?;
         }
@@ -141,6 +171,64 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn successful_hook_outputs_only_updated_json() {
+        let output = r#"{"habitica_uuid":"new-link"}"#;
+        assert_eq!(
+            render_hook_output(r#"{"description":"original"}"#, Ok(output.to_string())),
+            [output]
+        );
+    }
+
+    #[test]
+    fn failed_hook_preserves_input_and_reports_error() {
+        let input = r#"{ "description": "completed", "habitica_uuid": "existing-link" }"#;
+        let output = render_hook_output(input, Err(Error::custom("network unavailable")));
+        assert_eq!(output.len(), 2);
+        assert_eq!(output[0], input);
+        assert!(output[1].starts_with("task2habitica: not synced"));
+        assert!(output[1].contains("network unavailable"));
+        assert!(output[1].contains("task2habitica sync"));
+    }
+
+    #[test]
+    fn hook_input_preserves_json_and_selects_new_task() {
+        let old_json = r#"{"description":"old"}"#;
+        let new_json = r#"{ "description": "new", "custom": 42 }"#;
+        let input = format!("{old_json}\r\n{new_json}\r\n");
+        let mut lines = io::Cursor::new(input).lines();
+        assert_eq!(
+            read_hook_line(&mut lines, "No old task provided").expect("old task"),
+            old_json
+        );
+        assert_eq!(
+            read_hook_line(&mut lines, "No new task provided").expect("new task"),
+            new_json
+        );
+    }
+
+    #[test]
+    fn hook_input_rejects_missing_or_empty_lines() {
+        for input in ["", "\n", " \t\r\n"] {
+            let mut lines = io::Cursor::new(input).lines();
+            let error = read_hook_line(&mut lines, "No input provided").expect_err("invalid input");
+            assert_eq!(error.to_string(), "No input provided");
+        }
+
+        let mut lines = io::Cursor::new("{}\n").lines();
+        read_hook_line(&mut lines, "No old task provided").expect("old task");
+        let error =
+            read_hook_line(&mut lines, "No new task provided").expect_err("missing new task");
+        assert_eq!(error.to_string(), "No new task provided");
+    }
+
+    #[test]
+    fn hook_input_propagates_read_errors() {
+        let mut lines = std::iter::once(Err(io::Error::other("stdin failed")));
+        let error = read_hook_line(&mut lines, "No input provided").expect_err("read failure");
+        assert!(error.to_string().contains("stdin failed"));
+    }
 
     #[test]
     fn sync_force_remains_opt_in() {
