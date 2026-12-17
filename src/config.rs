@@ -2,6 +2,10 @@ use std::{env, path::PathBuf, process::Command};
 
 use crate::error::{Error, Result};
 
+pub(crate) mod credentials;
+
+use credentials::{credentials_path, read_credentials_file};
+
 pub const STATS_CACHE_FILENAME: &str = "cached_habitica_stats.json";
 
 /// Taskwarrior metadata forwarded by hook scripts.
@@ -26,7 +30,7 @@ impl HookArgs {
     }
 }
 
-/// Configuration loaded from .taskrc and environment
+/// Configuration loaded from the environment, credentials file and .taskrc.
 #[derive(Debug, Clone)]
 pub struct Config {
     pub habitica_user_id: String,
@@ -58,11 +62,7 @@ impl Config {
             Self::check_version(&version_str)?;
         }
 
-        // Read Habitica credentials (env vars take precedence over .taskrc)
-        let habitica_user_id =
-            Self::get_habitica_credential("HABITICA_USER_ID", "rc.habitica.user_id")?;
-        let habitica_api_key =
-            Self::get_habitica_credential("HABITICA_API_KEY", "rc.habitica.api_key")?;
+        let (habitica_user_id, habitica_api_key) = Self::habitica_credentials()?;
 
         // Validate credentials are present
         if habitica_user_id.is_empty() || habitica_api_key.is_empty() {
@@ -164,18 +164,27 @@ impl Config {
         }
     }
 
-    /// Get Habitica credential from environment variable or .taskrc
-    /// Environment variables take precedence over .taskrc values
-    fn get_habitica_credential(env_var: &str, taskrc_key: &str) -> Result<String> {
-        // Check environment variable first
-        if let Ok(value) = env::var(env_var) {
-            let value = value.trim().to_string();
-            if !value.is_empty() {
-                return Ok(value);
-            }
+    /// Resolve both credentials once, sharing the same lookup order with setup.
+    pub(crate) fn habitica_credentials() -> Result<(String, String)> {
+        let mut user_id = Self::environment_credential("HABITICA_USER_ID");
+        let mut api_key = Self::environment_credential("HABITICA_API_KEY");
+        if user_id.is_none() || api_key.is_none() {
+            let file = read_credentials_file(&credentials_path()?)?.unwrap_or_default();
+            user_id = user_id.or(file.user_id);
+            api_key = api_key.or(file.api_key);
         }
 
-        Self::get_taskrc_value(taskrc_key)
+        Ok((
+            user_id.map_or_else(|| Self::get_taskrc_value("rc.habitica.user_id"), Ok)?,
+            api_key.map_or_else(|| Self::get_taskrc_value("rc.habitica.api_key"), Ok)?,
+        ))
+    }
+
+    fn environment_credential(name: &str) -> Option<String> {
+        env::var(name)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
     }
 
     /// Expand ~ in paths to home directory
@@ -258,5 +267,156 @@ mod tests {
         let path = "/tmp/test";
         let expanded = Config::expand_path(path).expect("Failed to expand path in test");
         assert_eq!(expanded.to_string_lossy(), path);
+    }
+
+    // Child processes isolate environment changes from parallel tests.
+    #[cfg(unix)]
+    #[test]
+    fn test_credential_lookup_order() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        const CHILD: &str = "TASK2HABITICA_TEST_CREDENTIAL_CHILD";
+        if env::var_os(CHILD).is_some() {
+            let result = Config::load_with(
+                false,
+                &HookArgs {
+                    version: Some("3.4.2".to_string()),
+                    data: Some(PathBuf::from("/test/data")),
+                },
+            );
+            if env::var("EXPECTED_USER").unwrap() == "error" {
+                assert!(matches!(result, Err(Error::ConfigError(_))));
+            } else {
+                let config = result.unwrap();
+                assert_eq!(config.habitica_user_id, env::var("EXPECTED_USER").unwrap());
+                assert_eq!(config.habitica_api_key, env::var("EXPECTED_KEY").unwrap());
+                assert_eq!(config.data_location, PathBuf::from("/test/data"));
+            }
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let task = dir.path().join("task");
+        let log = dir.path().join("calls");
+        fs::write(
+            &task,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$CALL_LOG\"\n\
+             case \"$*\" in\n\
+             'rc.hooks=off _get rc.habitica.user_id') echo taskrc-user;;\n\
+             'rc.hooks=off _get rc.habitica.api_key') echo taskrc-test-key;;\n\
+             'rc.hooks=off _get rc.tasknote.'*) :;;\n\
+             *) exit 1;;\nesac\n",
+        )
+        .unwrap();
+        fs::set_permissions(&task, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.path().join("credentials");
+        let missing = dir.path().join("missing");
+        for (contents, env_user, env_key, expected_user, expected_key, use_missing) in [
+            (
+                "HABITICA_USER_ID=file-user\nHABITICA_API_KEY=file-test-key\n",
+                " env-user ",
+                "env-test-key",
+                "env-user",
+                "env-test-key",
+                false,
+            ),
+            (
+                "HABITICA_USER_ID=file-user\nHABITICA_API_KEY=file-test-key\n",
+                "",
+                "",
+                "file-user",
+                "file-test-key",
+                false,
+            ),
+            (
+                "HABITICA_USER_ID=file-user\nHABITICA_API_KEY=file-test-key\n",
+                "env-user",
+                " ",
+                "env-user",
+                "file-test-key",
+                false,
+            ),
+            (
+                "HABITICA_USER_ID=file-user\n",
+                "",
+                "",
+                "file-user",
+                "taskrc-test-key",
+                false,
+            ),
+            (
+                "HABITICA_USER_ID=''\nHABITICA_API_KEY= \n",
+                "",
+                "",
+                "taskrc-user",
+                "taskrc-test-key",
+                false,
+            ),
+            ("", "", "", "taskrc-user", "taskrc-test-key", true),
+        ] {
+            fs::write(&path, contents).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::write(&log, "").unwrap();
+            let output = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "config::tests::test_credential_lookup_order",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("PATH", dir.path())
+                .env("CALL_LOG", &log)
+                .env(
+                    "TASK2HABITICA_CREDENTIALS",
+                    if use_missing { &missing } else { &path },
+                )
+                .env("HABITICA_USER_ID", env_user)
+                .env("HABITICA_API_KEY", env_key)
+                .env("EXPECTED_USER", expected_user)
+                .env("EXPECTED_KEY", expected_key)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            let calls = fs::read_to_string(&log).unwrap();
+            assert_eq!(
+                calls.matches("rc.habitica.user_id").count(),
+                usize::from(expected_user == "taskrc-user")
+            );
+            assert_eq!(
+                calls.matches("rc.habitica.api_key").count(),
+                usize::from(expected_key == "taskrc-test-key")
+            );
+            assert!(!calls.contains("rc.data.location"));
+            let warnings = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                warnings.matches("chmod 600").count(),
+                usize::from(!use_missing && env_key.trim().is_empty())
+            );
+        }
+
+        // An unreadable source must not override complete environment credentials.
+        for (user, key, expected) in [("env-user", "env-test-key", "env-user"), ("", "", "error")] {
+            let output = Command::new(env::current_exe().unwrap())
+                .args(["--exact", "config::tests::test_credential_lookup_order"])
+                .env(CHILD, "1")
+                .env("TASK2HABITICA_CREDENTIALS", dir.path())
+                .env("PATH", dir.path())
+                .env("CALL_LOG", &log)
+                .env("HABITICA_USER_ID", user)
+                .env("HABITICA_API_KEY", key)
+                .env("EXPECTED_USER", expected)
+                .env("EXPECTED_KEY", key)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
     }
 }
