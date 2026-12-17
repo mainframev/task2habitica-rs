@@ -29,7 +29,7 @@ The `setup` command will interactively:
 - Configure required UDAs in your `.taskrc`
 - Prompt for your Habitica credentials
 - Validate your API connection
-- Add credentials to your shell profile
+- Save credentials in a private credentials file without changing your shell profile
 
 ### From Source
 
@@ -55,15 +55,49 @@ The `task2habitica setup` command handles all configuration automatically. If yo
 
 #### Habitica Credentials
 
-You can configure your Habitica credentials using either environment variables or your `.taskrc` file.
-Environment variables take precedence if both are set.
+Credentials are read per value from environment variables, then the credentials file, then `.taskrc`.
+Empty values fall back to the next source.
 
-##### Environment Variables (Recommended)
+##### Credentials file (recommended)
+
+Run `task2habitica setup` to create a private credentials file. No shell configuration is needed.
+The default path is:
+
+- Linux: `~/.config/task2habitica/credentials` (or `$XDG_CONFIG_HOME/task2habitica/credentials`)
+- macOS: `~/Library/Application Support/task2habitica/credentials`
+- Windows: `%APPDATA%\task2habitica\credentials`
+
+Set `TASK2HABITICA_CREDENTIALS` to use a different file path.
+For manual configuration, create the parent directory and add:
+
+```text
+# Habitica credentials
+HABITICA_USER_ID=YOUR_USER_ID
+HABITICA_API_KEY=YOUR_API_KEY
+```
+
+Whitespace and one pair of surrounding single or double quotes are trimmed. Unknown keys are ignored.
+Values must not contain newlines. On Unix, restrict access to your account:
+
+```bash
+# Use your credentials file path; this example is for Linux.
+chmod 600 ~/.config/task2habitica/credentials
+```
+
+Setup writes the file with mode `0600` on Unix. On Windows, use file permissions to restrict access to your account.
+Keep this file out of public repositories.
+
+##### Environment Variables
 
 ```bash
 export HABITICA_USER_ID=YOUR_USER_ID
 export HABITICA_API_KEY=YOUR_API_KEY
 ```
+
+Environment variables take precedence over the credentials file.
+If an older setup saved credentials in your shell profile, setup leaves them unchanged and prints a notice.
+You may want to remove those exports manually, since profiles are often world-readable or published.
+Unset the variables in your current shell too if you want to use the credentials file immediately.
 
 ##### .taskrc
 
